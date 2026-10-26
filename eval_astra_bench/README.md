@@ -248,3 +248,9 @@ python3 -m eval_astra_bench.rescore_release \
 - `launch.sh` 可续跑；step 1000 的两条冒烟输出已校验后保留，正式运行从其后继续。
 
 LoRA 运行身份额外记录导出文件和 processor 的 SHA256、基座元数据哈希及分片文件大小／mtime，避免误将不同适配器或评分头混入续跑结果。相关验证记录为 `adapter_tests.log`、`queue_test.log` 和 `smoke.log`。
+
+## 2026-10-26 ICL 27B 4GPU
+
+展示名称 **ICL 27B 4GPU** 指训练目录 `logs/icl_27b_lora_4gpu_001`，训练 world size=4；与此前 `icl_27b_lora_16gpu_001` 区分。评测检查点为 1000、2000、3000、4000、5000，独立进程并行使用 GPU 0～4。推理入口、BF16 autocast、FP32 权重、五帧 ICL、batch size 32、每进程 8 核/8 读线程/两批预取均与此前 LoRA 评测一致。
+
+tmux：`astra_icl27b_4gpu_20261026`。输出目录 `outputs/icl_27b_4gpu_equal_keyframes_20261026/`；`status.json` 为进度，`logs/` 为各检查点日志。每项完成后自动计分，全部完成后输出 `summary.csv`、`summary.md`、逐任务明细，并生成包含此前 17 组结果的 `comparison_all_models.csv` / `.json`。沿用 `fixtures/ood_equal_keyframes_v1` 的固定 502 条轨迹、26,816 个帧对、0.1 阈值及全来源毛巾排除规则。
