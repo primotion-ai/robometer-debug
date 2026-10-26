@@ -60,8 +60,14 @@ def load_model(cfg):
     backbone.config.text_config.use_cache = False
     if cfg.freeze_vision:
         backbone.visual.requires_grad_(False)
+    if cfg.get('lora') is not None:
+        from .lora import attach_lora
+        backbone = attach_lora(backbone, cfg.lora)
     if cfg.gradient_checkpointing and cfg.precision != 'pure_fp16':
         backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
     model = ICLProgressModel(backbone, cfg.head_dim)
+    if cfg.get('lora') is not None:
+        from .lora import audit_lora
+        model.lora_audit = audit_lora(model)
     processor = AutoProcessor.from_pretrained(cfg.path, local_files_only=True)
     return model, processor

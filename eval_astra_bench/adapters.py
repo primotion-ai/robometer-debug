@@ -50,6 +50,9 @@ def load_icl(checkpoint, *, device_map='single', base_model=None):
 
     checkpoint = Path(checkpoint).resolve()
     cfg = OmegaConf.load(checkpoint/'icl_config.yaml')
+    if cfg.model.name == '27b_lora':
+        from .lora_loader import load_icl_lora
+        return load_icl_lora(checkpoint, device_map=device_map, base_model=base_model)
     state = json.loads((checkpoint/'icl_state.json').read_text())
     if cfg.model.name not in ('4b', '27b', '397b') or cfg.model.name != state['model']:
         raise ValueError('Expected matching ICL 4b/27b/397b checkpoint config and state')

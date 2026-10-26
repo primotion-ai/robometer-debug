@@ -129,6 +129,92 @@ not a claim that the node has enough memory. CPU offload requires accumulation=1
 
 ## Checkpoints and resume
 
+### 27B full-attention LoRA
+
+The independent `27b_lora` recipe inherits 27B's batch 16/GPU, workers 10/GPU,
+LR 1e-5, 5,000 updates, save every 1,000 and eval every 500. Data remains
+`/mnt/dataset/robometer-1m`, successful ID trajectories, 2–11 references and one
+query. LoRA uses r=256, alpha=64 (ordinary alpha/r scaling=0.25), dropout=0.05,
+bias=none, no quantization. Only the exact language full-attention Q/K/V/O paths
+receive adapters: 16 layers, 64 projections, 167,772,160 adapter parameters.
+The 2,839,809 ICL head parameters also train; all original backbone parameters
+(including linear attention, MLP, embeddings and vision) are frozen. The Q
+projection includes this architecture's attention gate output.
+
+Storage remains FP32 with BF16 autocast, FLA/SDPA and non-reentrant gradient
+checkpointing. FSDP FULL_SHARD uses PEFT's policy to separately wrap trainable
+adapter/head leaves and frozen backbone blocks. The installed optional torchao
+version is incompatible with PEFT's quantized dispatcher; this unquantized recipe
+explicitly selects PEFT's ordinary Linear implementation without changing the
+shared environment. Portable exports should be loaded using the helper below.
+
+```bash
+# Single-node 8-GPU debug: SAME batch 16 and workers 10, three updates.
+# W&B, evaluation and checkpoint writes are forcibly disabled.
+RUN_NAME=icl_27b_lora_debug_001 bash run_scripts/icl/27b_lora_debug.sh
+
+# Full single-node training: four GPUs by default (W&B on global rank 0).
+RUN_NAME=icl_27b_lora_single_001 bash run_scripts/icl/27b_lora_single.sh
+
+# Platform: once per node, NNODES=2, NPROC_PER_NODE=8, WORLD_SIZE=16,
+# NODE_RANK=0..1, common MASTER_ADDR/MASTER_PORT/RUN_NAME. Global batch=256.
+RUN_NAME=icl_27b_lora_16gpu_001 bash /mnt/liuzihao/project/robometer/run_scripts/icl/27b_lora_multi.sh
+```
+
+The LoRA multi-node default is two nodes; explicit platform topology takes
+precedence. The original full-parameter 27B default remains four nodes. These
+wrappers also accept `--dry-run` and dotted overrides. Single-node formal training
+defaults to four GPUs (global batch 64, workers 10/GPU); explicit GPUS_PER_NODE
+overrides this default. Single-node debug remains eight GPUs (global batch 128).
+Per-GPU batch, LR, total updates and checkpoint/evaluation intervals are unchanged.
+Use a new run name for each fresh experiment.
+
+LoRA checkpoints retain the full sharded Accelerate training state for resume,
+including frozen weights; they are NOT adapter-only training checkpoints. Each
+also exports a portable `lora_export/` containing `adapter_model.safetensors`,
+`adapter_config.json`, `icl_head.safetensors`, and `icl_model_config.yaml`.
+Export gathers full model state to rank-0 CPU temporarily, then writes only the
+adapter/head tensors. Allow approximately 100 GiB CPU memory for this gathering.
+The portable files omit optimizer/RNG/data cursor and require the original base
+model for inference. To load them before distributed wrapping:
+
+```python
+from omegaconf import OmegaConf
+from robometer.icl_progress.model import load_model
+from robometer.icl_progress.lora import load_adapter_head
+
+export = '/absolute/path/to/checkpoint-1000/lora_export'
+model, processor = load_model(OmegaConf.load(export + '/icl_model_config.yaml'))
+load_adapter_head(model, export)
+model.eval()
+```
+
+Full training resume uses the checkpoint directory (not `lora_export/`):
+
+```bash
+RUN_NAME=icl_27b_lora_16gpu_001 bash run_scripts/icl/27b_lora_multi.sh \
+  train.resume=/absolute/path/to/logs/icl_27b_lora_16gpu_001/checkpoint-1000
+```
+
+Validation: 11 CPU tests pass, including adapter/head export round-trip, frozen
+parameter checks, launcher isolation, and a reduced real Qwen3.5 model's backward
+through frozen linear-attention layers with gradient checkpointing (CPU reference
+kernels). The full 27B architecture was checked on meta tensors for exact target
+scope and parameter counts. A two-GPU tiny FSDP run verified nonzero-rank meta
+loading, accumulation=2, three updates, evaluation, all three checkpoints and
+resume from update 1. Exported adapter/head tensors exactly match the full
+checkpoint; resumed losses differ by at most 4.2e-5. A subsequent full-size 27B
+LoRA smoke test completed three updates on eight B200 GPUs with batch=2/GPU,
+workers=10, FLA and gradient checkpointing. Every rank passed optimizer-state
+coverage checks; there were no nonfinite skips or OOMs. Peak PyTorch allocation
+was 22.07 GiB/GPU (including loading). GPUs were shared with another job, so the
+25.6/24.6/5.6-second update times do not establish dedicated-node throughput.
+W&B, evaluation and checkpoint saving were disabled. Batch=16 capacity, full-size
+checkpoint saving and physical two-node communication remain unvalidated.
+Evidence: `reports/icl_lora_validation_20261021/bs2_8gpu.json`.
+
+### Training state
+
 `checkpoint-N` is an Accelerate training-state checkpoint (including the ICL head,
 optimizer, scheduler, RNG and successful-update/data cursor), not an original RBM
 checkpoint or a standalone Hugging Face model export. Under FSDP it is sharded.

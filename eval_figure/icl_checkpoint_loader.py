@@ -2,7 +2,7 @@
 import torch
 
 
-def load_icl_checkpoint(config, checkpoint):
+def load_icl_checkpoint(config, checkpoint, min_free_gpu_mib=0):
     from safetensors.torch import load_file
     from robometer.icl_progress.model import load_model, ICLProgressModel
     dcp_path = checkpoint/'pytorch_model_fsdp_0'
@@ -54,6 +54,14 @@ def load_icl_checkpoint(config, checkpoint):
         checkpoint_format = 'safetensors'
     if any(t.is_meta for t in list(model.parameters())+list(model.buffers())):
         raise ValueError('Unmaterialized model tensors after loading')
+    if min_free_gpu_mib:
+        import time
+        while True:
+            free_mib=torch.cuda.mem_get_info(0)[0]//2**20
+            if free_mib>=min_free_gpu_mib:
+                break
+            print(f'WAITING_GPU_MEMORY: free={free_mib} MiB, required={min_free_gpu_mib} MiB',flush=True)
+            time.sleep(30)
     model.eval().requires_grad_(False).to('cuda:0')
     report = dict(checkpoint=str(checkpoint.resolve()), format=checkpoint_format, tensors_loaded=count,
                   missing_keys=loaded.missing_keys, unexpected_keys=loaded.unexpected_keys,

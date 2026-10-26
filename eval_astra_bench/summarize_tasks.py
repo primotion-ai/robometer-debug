@@ -69,14 +69,15 @@ def main():
         return '\n'.join(lines)
     text=['# 新 equal-keyframes benchmark 逐任务结果','',
           '阈值 0.1；按任务文字聚合；得分为正确帧对数 / 本任务对应模式的帧对数。',
-          '共 40 个任务、12 组模型。Uncap the red pen 只有 1 条轨迹，因此跨轨迹得分为 —。','']
+          f'共 {len(tasks)} 个任务、{len(models)} 组模型。没有跨轨迹帧对的任务得分为 —。','']
     for model in models:
         text.extend([f'## {model}','',table([model]),''])
     (args.output/'per_task.md').write_text('\n'.join(text))
     selected=['icl_27b_step4000','official_4b_uniform8_interp32']
-    comparison=table(selected)
-    (args.output/'best_icl_vs_official.md').write_text('# ICL 27B step 4000 与官方 4B 8 帧插值\n\n'+comparison+'\n')
-    print(comparison)
+    if all(model in models for model in selected):
+        comparison=table(selected)
+        (args.output/'best_icl_vs_official.md').write_text('# ICL 27B step 4000 与官方 4B 8 帧插值\n\n'+comparison+'\n')
+        print(comparison)
     print(f'Validated {len(rows)} task/model rows against overall score numerators and denominators.')
 
 

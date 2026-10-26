@@ -5,10 +5,24 @@ from omegaconf import OmegaConf
 
 def load_config(model, overrides=()):
     root = Path(__file__).parent / 'configs'
-    cfg = OmegaConf.merge(OmegaConf.load(root / 'base.yaml'), OmegaConf.load(root / f'{model}.yaml'))
+    recipes = [root / 'base.yaml']
+    if model == '27b_lora':
+        recipes.append(root / '27b.yaml')
+    recipes.append(root / f'{model}.yaml')
+    cfg = OmegaConf.merge(*(OmegaConf.load(path) for path in recipes))
     OmegaConf.set_struct(cfg, True)
     cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
     cfg.model.name = model
+    lora = cfg.model.get('lora')
+    if model == '27b_lora' and lora is None:
+        raise ValueError('27b_lora requires its LoRA configuration')
+    if lora is not None:
+        if model != '27b_lora' or not cfg.model.freeze_vision or cfg.model.precision != 'bf16':
+            raise ValueError('LoRA is isolated to the 27b_lora BF16 recipe with frozen vision')
+        if lora.r < 1 or lora.alpha <= 0 or not 0 <= lora.dropout < 1:
+            raise ValueError('Require positive LoRA rank/alpha and dropout in [0,1)')
+        if lora.bias != 'none' or list(lora.target_modules) != ['q_proj', 'k_proj', 'v_proj', 'o_proj']:
+            raise ValueError('ICL LoRA only supports full-attention Q/K/V/O, with bias=none')
     if not 2 <= cfg.data.min_keyframes <= cfg.data.max_keyframes <= 11:
         raise ValueError('Require 2 <= min_keyframes <= max_keyframes <= 11')
     if not 0 < cfg.data.validation_fraction < 1:

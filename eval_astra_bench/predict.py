@@ -32,6 +32,20 @@ def run_predictions(args):
                     metadata_sha256={p:file_hash(checkpoint/p) for p in metadata_files if (checkpoint/p).is_file()},
                     weights=[dict(path=str(p.relative_to(checkpoint)), size=p.stat().st_size,
                                   mtime_ns=p.stat().st_mtime_ns) for p in weights if p.is_file()])
+    if (checkpoint/'lora_export').is_dir():
+        from omegaconf import OmegaConf
+        cfg = OmegaConf.load(checkpoint/'icl_config.yaml')
+        base = (args.base_model or Path(cfg.model.path)).resolve()
+        exported = sorted((checkpoint/'lora_export').glob('*'))
+        processor_files = sorted((checkpoint/'processor').glob('*'))
+        identity['format'] = 'frozen_base_plus_lora_export_and_icl_head'
+        identity['weights'] = []  # The training DCP is not used for portable export inference.
+        identity['export_sha256'] = {p.name:file_hash(p) for p in exported if p.is_file()}
+        identity['processor_sha256'] = {p.name:file_hash(p) for p in processor_files if p.is_file()}
+        identity['base_model'] = dict(path=str(base),
+            metadata_sha256={p.name:file_hash(p) for p in base.glob('*.json') if p.is_file()},
+            weights=[dict(path=p.name,size=p.stat().st_size,mtime_ns=p.stat().st_mtime_ns)
+                     for p in sorted(base.glob('*.safetensors'))])
     run = dict(schema_version=PREDICTION_SCHEMA, benchmark_id=info['benchmark_id'], adapter=args.adapter,
                model_id=args.model_id, checkpoint=identity, data_root=str(root), batch_size=args.batch_size,
                device_map=args.device_map, base_model=str(args.base_model.resolve()) if args.base_model else None,

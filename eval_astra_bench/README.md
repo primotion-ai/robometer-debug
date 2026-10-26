@@ -232,3 +232,19 @@ python3 -m eval_astra_bench.rescore_release \
 帧对直接保留旧固定集合的 ID、方向、端点，过滤新集合中不存在的轨迹后共 26,816 对：同轨迹 16,064 对、跨轨迹 10,752 对，阈值仍为 0.1。每个跨轨迹对均检查属于同任务、同一新标注标尺。跨轨迹抽样分层仍继承旧版参考标尺的配额，不按新版 40 个标尺重新随机采样，因此部分新标尺会合并旧版多个抽样分层。各模型使用完全相同的帧对。新版本未提供原版的人工冲突字段，该诊断维度标记为未提供，不能据此宣称没有冲突。
 
 结果保存到 `outputs/equal_keyframes_v1_20261019/summary.csv`、`summary.json` 和各模型的 `scores/`。旧版本 fixture、预测和得分全部保留。
+
+## 2026-10-23 ICL 27B LoRA 全检查点评测
+
+训练目录：`logs/icl_27b_lora_16gpu_001`；检查点 1000、2000、3000、4000、5000。LoRA 推理使用训练时相同的 Qwen3.8-27B 基座加载方式、全注意力 Q/K/V/O 适配器和 ICL 评分头。逐一校验导出的 128 个适配器张量和 12 个头张量，保持 FP32 参数、BF16 autocast、FLA 和原训练 prompt；eval 模式关闭 dropout，不合并适配器。
+
+新数据已迁至 `/mnt_slow/wangchunfeng/project/keqing_dev/dataset/robometer-1m-ood-label/ood-r177-equal-keyframes-v1`，manifest 与校验清单哈希和原发布版一致。沿用 `fixtures/ood_equal_keyframes_v1` 的 502 条轨迹、40 个任务、原五帧 ICL 参考与 26,816 个固定帧对；没有重新选择或调整关键帧。
+
+- tmux：`astra_lora27b_20261023`。
+- 5 个进程分别占用 GPU 0～4，各自绑定 8 核、8 个读图线程，预加载 2 批；query-frame batch size 32。
+- 输出：`outputs/lora_27b_equal_keyframes_20261023/`。
+- `plan.json` 固定全部命令和代码哈希；`status.json` / `queue.log` 给出进度。
+- 每模型输出 `predictions.jsonl`、运行／加载元数据和自动计算的 `scores/metrics.json`、`scores/pair_results.jsonl`。
+- 全部完成后自动生成 `summary.csv` / `summary.json` 及 `by_task/per_task.csv`、`by_task/per_task.md`。
+- `launch.sh` 可续跑；step 1000 的两条冒烟输出已校验后保留，正式运行从其后继续。
+
+LoRA 运行身份额外记录导出文件和 processor 的 SHA256、基座元数据哈希及分片文件大小／mtime，避免误将不同适配器或评分头混入续跑结果。相关验证记录为 `adapter_tests.log`、`queue_test.log` 和 `smoke.log`。

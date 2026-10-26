@@ -88,7 +88,7 @@ def audit_fp16(model, optimizer, accelerator):
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument('--model', choices=['4b', '27b', '397b'], required=True)
+    parser.add_argument('--model', choices=['4b', '27b', '397b', '27b_lora'], required=True)
     args, overrides = parser.parse_known_args()
     if any('=' not in s for s in overrides):
         parser.error('Overrides must be dotted key=value')
@@ -132,6 +132,13 @@ def main():
     log_event(accelerator, output, {'phase': 'model_loading', 'train_trajectories': sum(map(len, store.indices['train'].values())),
                                    'validation_trajectories': sum(map(len, store.indices['validation'].values()))})
     model, processor = load_model(cfg.model)
+    if cfg.model.get('lora') is not None:
+        from .lora import audit_lora
+        log_event(accelerator, output, {'phase': 'lora_audit', **audit_lora(model)})
+        if accelerator.state.fsdp_plugin is not None:
+            from peft.utils.other import fsdp_auto_wrap_policy
+            # Separate trainable adapter/head leaves from frozen backbone weights.
+            accelerator.state.fsdp_plugin.auto_wrap_policy = fsdp_auto_wrap_policy(model)
     log_event(accelerator, output, {'phase': 'model_loaded',
                'parameters': sum(p.numel() for p in model.parameters()),
                'trainable_parameters': sum(p.numel() for p in model.parameters() if p.requires_grad),
@@ -199,6 +206,14 @@ def main():
         path = output / f'checkpoint-{cursor.updates}'
         accelerator.wait_for_everyone()
         accelerator.save_state(str(path))
+        if cfg.model.get('lora') is not None:
+            from .lora import write_lora_export
+            # Collective on all ranks; full weights are offloaded to rank-0 CPU.
+            # Export only adapters + head, while save_state retains exact resume state.
+            state = accelerator.get_state_dict(model)
+            if accelerator.is_main_process:
+                write_lora_export(accelerator.unwrap_model(model), state, path / 'lora_export', cfg.model)
+            del state
         if accelerator.is_main_process:
             OmegaConf.save(cfg, path / 'icl_config.yaml')
             processor.save_pretrained(path / 'processor')
@@ -247,7 +262,7 @@ def main():
             state_numel = sum(state['exp_avg'].numel() for state in optimizer.state.values() if 'exp_avg' in state)
             param_numel = sum(p.numel() for p in model.parameters() if p.requires_grad)
             counts = accelerator.gather(torch.tensor([[param_numel, state_numel]], device=accelerator.device)).cpu().tolist()
-            if any(params == 0 or moments != params for params, moments in counts):
+            if sum(params for params, _ in counts) == 0 or any(moments != params for params, moments in counts):
                 raise RuntimeError(f'AdamW state coverage does not match trainable parameter shards: {counts}')
             log_event(accelerator, output, {'phase': 'optimizer_audit', 'parameter_and_moment_numel_by_rank': counts})
             if pure:

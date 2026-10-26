@@ -15,16 +15,20 @@ ROOT = Path(__file__).resolve().parents[2]
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument('mode', choices=['single', 'multi', 'debug'])
-    parser.add_argument('model', choices=['4b', '27b', '397b'])
+    parser.add_argument('model', choices=['4b', '27b', '397b', '27b_lora'])
     parser.add_argument('--dry-run', action='store_true')
     args, overrides = parser.parse_known_args()
     if any('=' not in s or s.startswith('--') for s in overrides):
         parser.error('Overrides must be dotted key=value')
     disable_network_proxies(os.environ)
     env = os.environ.copy()
+    if args.mode == 'single' and args.model == '27b_lora':
+        env.setdefault('GPUS_PER_NODE', '4')
     if args.mode == 'multi' and args.model == '27b':
         # Default to four nodes; explicit platform topology remains authoritative.
         env.setdefault('NNODES', '4')
+    if args.mode == 'multi' and args.model == '27b_lora':
+        env.setdefault('NNODES', '2')
     nodes, gpus, rank = resolve_topology(args.mode, env)
     if args.mode == 'multi' and (not env.get('MASTER_ADDR') or not env.get('RUN_NAME')):
         parser.error('Multi-node requires MASTER_ADDR and the same RUN_NAME on all nodes')
@@ -33,7 +37,9 @@ def main():
         parser.error('RUN_NAME must be a simple directory name')
     runtime = [f'train.output_dir=logs/{name}']
     if args.mode == 'debug':
-        runtime += ['train.max_steps=3', 'train.batch_size=1', 'data.workers=2']
+        runtime += ['train.max_steps=3']
+        if args.model != '27b_lora':
+            runtime += ['train.batch_size=1', 'data.workers=2']
     runtime += overrides
     if args.mode == 'debug':
         runtime += ['logging.wandb=false', 'train.save_steps=0', 'train.eval_steps=0']

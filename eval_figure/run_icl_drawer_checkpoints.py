@@ -17,12 +17,12 @@ sys.path.insert(0, str(ROOT))
 from eval_figure.plot_icl_drawer_progress import REFERENCE_ID, KEYFRAMES, ANCHORS, SUBSET, TASK
 
 
-def audit(result, checkpoint, step, batch_size):
+def audit(result, checkpoint, step, batch_size, reference_id=REFERENCE_ID, keyframes=KEYFRAMES, anchors=ANCHORS, task=TASK):
     assert result['checkpoint'] == str(checkpoint.resolve())
     assert result['training_state']['updates'] == step
-    assert result['reference_id'] == REFERENCE_ID and result['reference_frame_indices'] == KEYFRAMES
-    assert result['anchor_progress'] == ANCHORS and result['index_base'] == 0
-    assert result['dataset'] == SUBSET and result['task'] == TASK
+    assert result['reference_id'] == reference_id and result['reference_frame_indices'] == keyframes
+    assert result['anchor_progress'] == anchors and result['index_base'] == 0
+    assert result['dataset'] == SUBSET and result['task'] == task
     assert result['batch_size'] == batch_size and result['query_history'] is False
     assert result['batch_vs_single_check']['passed']
     trajectories = result['trajectories']
@@ -31,11 +31,11 @@ def audit(result, checkpoint, step, batch_size):
         assert row['frame_indices'] == list(range(32))
         assert len(row['progress']) == len(row['probabilities']) == len(row['logits']) == 32
         for value, probs, logits in zip(row['progress'], row['probabilities'], row['logits']):
-            assert len(probs) == len(logits) == 5
+            assert len(probs) == len(logits) == len(anchors)
             assert all(math.isfinite(x) for x in [value, *probs, *logits])
             assert all(0 <= p <= 1 for p in probs) and 0 <= value <= 1
             assert abs(sum(probs)-1) < 1e-6
-            assert abs(sum(p*a for p,a in zip(probs, ANCHORS))-value) < 1e-6
+            assert abs(sum(p*a for p,a in zip(probs, anchors))-value) < 1e-6
             exp = [math.exp(x-max(logits)) for x in logits]
             assert max(abs(p-e/sum(exp)) for p,e in zip(probs,exp)) < 1e-6
     return sorted((r['id'],r['quality_label'],r['task'],result['frame_sha256'][r['id']]) for r in trajectories)

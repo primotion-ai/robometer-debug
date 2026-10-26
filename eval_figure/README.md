@@ -91,3 +91,38 @@ To replot a 27B result without loading weights, specify its output directory:
 .venv/bin/python eval_figure/plot_icl_drawer_progress.py --plot-only \
   --output eval_figure/output/icl_27b_step5000_close_drawer
 ```
+
+## ICL banana task: selected 27B and 4B checkpoints
+
+```bash
+.venv/bin/python eval_figure/run_icl_banana_checkpoints.py \
+  --dataset-root /mnt_slow/dataset/robometer-1m --gpu 0 --batch-size 4
+```
+
+Runs **27B step 4000, 27B step 5000, 4B step 9000, and 4B step 12000**, sequentially. The six trajectories have task `Put the banana on the red plate`. Reference trajectory `11210ee0-2e3d-4f82-9319-91b0ff5b3d0d` supplies zero-based indices `[0, 20, 31]`, assigned anchors `[0, .5, 1]`. Each of the 32 frames in each trajectory is queried independently with the same three references. Progress is `0 * p0 + .5 * p1 + 1 * p2`; padded anchors are masked. These anchor values define the visualization scale, not measured progress ground truth.
+
+Outputs are in `eval_figure/output/icl_banana_selected_checkpoints/`: `comparison.png`/`.pdf` compare four checkpoints with common trajectory colors and axes; `index.html` links each model's detailed figure, reference thumbnails, and CSV. Each checkpoint directory contains `banana_icl_progress.png`/`.pdf`, raw `predictions.json`/`.csv`, strict load and training-format checks, and its log. Yellow diamonds mark the reference indices on its **predicted** curve. Reference frames queried against themselves are self-reference checks; the other five trajectories test reference transfer.
+
+The runner resumes from validated predictions and verifies identical input image hashes across models. The shared `plot_icl_drawer_progress.py` now accepts `--task`, `--reference-id`, `--keyframes`, `--anchors`, and `--figure-prefix`; its default task/reference remain the original drawer protocol. Replot a banana result without GPU inference:
+
+```bash
+.venv/bin/python eval_figure/plot_icl_drawer_progress.py --plot-only \
+  --dataset-root /mnt_slow/dataset/robometer-1m \
+  --output eval_figure/output/icl_banana_selected_checkpoints/icl_27b_step4000
+```
+
+## Banana: two label sources plus four ICL checkpoints
+
+```bash
+.venv/bin/python eval_figure/plot_banana_label_comparison.py
+```
+
+Reads the existing Astra `all_labels.csv`, the colleague release under `/mnt_slow/wangchunfeng/project/keqing_dev/dataset/robometer-1m-ood-label/ood-r177-equal-keyframes-v1`, and the four saved ICL prediction JSONs. No new model calls or GPU inference. Override `--peer-root`, `--astra-csv`, `--model-root`, `--dataset-root`, or `--output` if files move.
+
+Writes `output/banana_six_source_comparison/`: a 3×2 figure (`comparison_6panel.png/.pdf/.svg`), reference-image comparison (`reference_keyframes_comparison.png/.pdf/.svg`), gallery `index.html`, all 1,152 source/trajectory/frame values in `all_curves.csv`, and trajectory color / keyframe usage CSVs. All panels preserve the previous trajectory colors. Legend success/suboptimal/failure labels come from the original dataset, not generated terminal-outcome predictions.
+
+The colleague package uses one shared reference for all six trajectories: `11210ee0-2e3d-4f82-9319-91b0ff5b3d0d`, frames `[0,8,20,23,28,30,31]`, mapped to seven evenly spaced progress anchors. It does **not** use independently selected reference images for each query trajectory. Its plotted field is `frame_labels[].progress` (mapped P), not `base_progress` (q). This scale differs from the three-anchor Astra/ICL scale: frame 20 corresponds to 33.3% versus 50%. Values are shown without rescaling; the panels do not establish calibrated numerical equivalence or human ground truth.
+
+Checks include exact six-ID / 32-frame alignment, original dataset quality labels, Astra decoded-frame hashes and per-trajectory JSON/CSV equality, four ICL image hashes, all 192 colleague PNG checksums and image correspondence (same dimensions, per-frame pixel MAE and nearest-frame thumbnail comparison), and the colleague q-to-P mapping. `validation.json` records checks and source-file hashes; `selected_peer_reference.json` records the actual shared reference and keeps generated terminal outcomes separate from original dataset labels.
+
+The colleague PNGs have small pixel differences from the original frame cache; the script records these in `peer_image_comparison.json` and does not claim pixel-identical inputs. The colleague keyframe sheet displays the actual published PNGs.

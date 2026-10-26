@@ -9,5 +9,7 @@ baseline_eval_output/*
 .uv-python/
 .secrets/
 logs/
+# Also ignore logs when it is a symlink to mounted storage.
+/logs
 wandb/
 memory_log_rank*.txt

@@ -1,5 +1,6 @@
-"""Run an explicit prediction-only job plan across independent GPUs inside tmux."""
+"""Run an explicit multi-GPU plan, optionally scoring and summarizing outputs."""
 import argparse
+import csv
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -14,7 +15,7 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 
-from .core import file_hash, load_benchmark, write_json
+from .core import file_hash, load_benchmark, write_json, score
 
 
 def now():
@@ -76,6 +77,18 @@ def main():
                     subprocess.run([sys.executable,'-m','eval_astra_bench','validate',
                                     '--benchmark',plan['benchmark'],'--predictions',job['output']],
                                    cwd=root,env=env,stdout=stream,stderr=subprocess.STDOUT,check=True)
+                if plan.get('score_after_predict', False):
+                    score_dir = Path(job['output']).parent/'scores'
+                    metrics_path = score_dir/'metrics.json'
+                    if metrics_path.exists():
+                        metrics = json.loads(metrics_path.read_text())
+                        if metrics['benchmark_id'] != info['benchmark_id'] or metrics['predictions_sha256'] != file_hash(job['output']):
+                            raise ValueError('Existing scores do not match completed predictions')
+                    else:
+                        metrics = score(plan['benchmark'], job['output'], score_dir)
+                    update(name, metrics=str(metrics_path),
+                           within_accuracy=metrics['by_mode']['within']['accuracy'],
+                           cross_accuracy=metrics['by_mode']['cross']['accuracy'])
                 update(name,state='complete',finished_at=now(),elapsed_seconds=round(time.monotonic()-started,2),
                        trajectories=info['counts']['trajectories'],frames=info['counts']['frames'])
                 print(f'[{now()}] GPU {gpu} COMPLETE {name}',flush=True)
@@ -114,6 +127,24 @@ def main():
     heartbeat()
     failed=[name for name,job in state.items() if job['state']!='complete']
     print(f'[{now()}] QUEUE FINISHED: {len(state)-len(failed)}/{len(state)} complete; failed={failed}',flush=True)
+    if not failed and plan.get('score_after_predict', False):
+        results = []
+        for job in plan['jobs']:
+            metrics = json.loads((Path(job['output']).parent/'scores/metrics.json').read_text())
+            row = dict(model_id=job['name'])
+            for mode in ('within', 'cross', 'overall'):
+                values = metrics['overall'] if mode == 'overall' else metrics['by_mode'][mode]
+                row.update({f'{mode}_{key}':value for key,value in values.items()})
+            results.append(row)
+        write_json(output/'summary.json', dict(benchmark_id=info['benchmark_id'],
+                   tie_threshold=info['tie_threshold'], counts=info['counts'], results=results))
+        with (output/'summary.csv').open('w', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(results[0]))
+            writer.writeheader(); writer.writerows(results)
+        if not (output/'by_task').exists():
+            subprocess.run([sys.executable, '-m', 'eval_astra_bench.summarize_tasks',
+                            '--benchmark', plan['benchmark'], '--results', str(output),
+                            '--output', str(output/'by_task')], cwd=root, check=True)
     if failed:
         raise SystemExit(1)
 

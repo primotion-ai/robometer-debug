@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate ICL progress for six drawer trajectories with fixed reference images."""
+"""Evaluate ICL progress for six task trajectories with fixed reference images."""
 import argparse
 import csv
 import hashlib
@@ -22,13 +22,13 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def build_inputs(processor, references, queries, max_keyframes, max_pixels):
+def build_inputs(processor, references, queries, max_keyframes, max_pixels, task=TASK):
     """Same tokenization/positions as training, allowing cross-trajectory queries."""
     import torch
     from qwen_vl_utils import process_vision_info
     from robometer.icl_progress.collator import build_conversation
     processor.tokenizer.padding_side = 'right'
-    conversations = [build_conversation(TASK, references, query, max_pixels) for query in queries]
+    conversations = [build_conversation(task, references, query, max_pixels) for query in queries]
     texts = [processor.apply_chat_template(c, tokenize=False, add_generation_prompt=False) for c in conversations]
     images, _ = process_vision_info(conversations, image_patch_size=processor.image_processor.patch_size)
     inputs = processor(text=texts, images=images, padding=True, truncation=False,
@@ -39,7 +39,7 @@ def build_inputs(processor, references, queries, max_keyframes, max_pixels):
     for i in range(len(queries)):
         ends = torch.nonzero(inputs['input_ids'][i] == end_token, as_tuple=False).flatten()
         if len(ends) != len(references) + 1:
-            raise ValueError('Expected five reference images and one query image')
+            raise ValueError(f'Expected {len(references)} reference images and one query image')
         positions[i, :len(references)] = ends[:len(references)]
         mask[i, :len(references)] = True
     inputs.update(anchor_positions=positions, anchor_mask=mask,
@@ -47,12 +47,12 @@ def build_inputs(processor, references, queries, max_keyframes, max_pixels):
     return dict(inputs)
 
 
-def read_data(root):
+def read_data(root, task=TASK, reference_id=REFERENCE_ID):
     import numpy as np
     from datasets import load_from_disk
-    rows = [dict(r) for r in load_from_disk(str(root/SUBSET/'processed_dataset')) if r['task'] == TASK]
+    rows = [dict(r) for r in load_from_disk(str(root/SUBSET/'processed_dataset')) if r['task'] == task]
     if len(rows) != 6 or len({r['id'] for r in rows}) != 6:
-        raise ValueError('Expected six unique Close the drawer trajectories')
+        raise ValueError(f'Expected six unique {task} trajectories')
     arrays = {}
     for row in rows:
         path = root/SUBSET/'frames'/Path(row['frames']).name
@@ -62,7 +62,7 @@ def read_data(root):
             raise ValueError(f'Unexpected frames: {path}')
         arrays[row['id']] = frames
         row['resolved_frames'] = str(path)
-    if REFERENCE_ID not in arrays:
+    if reference_id not in arrays:
         raise ValueError('Reference trajectory missing')
     return rows, arrays
 
@@ -71,8 +71,11 @@ def render(result, arrays, output):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
+    REFERENCE_ID = result['reference_id']
+    KEYFRAMES = result['reference_frame_indices']
+    ANCHORS = result['anchor_progress']
     fig = plt.figure(figsize=(15, 9))
-    grid = fig.add_gridspec(2, 5, height_ratios=[3.7, 1.1])
+    grid = fig.add_gridspec(2, len(KEYFRAMES), height_ratios=[3.7, 1.1])
     ax = fig.add_subplot(grid[0, :])
     colors = ['#2563eb', '#0891b2', '#d97706', '#9333ea', '#16a34a', '#dc2626']
     ordered = sorted(result['trajectories'], key=lambda r: (r['id'] != REFERENCE_ID, r['quality_label'], r['id']))
@@ -95,11 +98,11 @@ def render(result, arrays, output):
                     bbox=dict(facecolor='white', edgecolor='none', alpha=.8, pad=1.5), zorder=7)
     ax.set(xlim=(-.6, 31.6), ylim=(-.025, 1.025), xlabel='Query frame index (zero-based)',
            ylabel='Probability-weighted progress')
-    ax.set_xticks([0, 4, 8, 12, 17, 22, 25, 28, 31])
-    ax.set_yticks(ANCHORS, ['0%', '25%', '50%', '75%', '100%'])
+    ax.set_xticks(sorted(set([0, 4, 8, 12, 16, 24, 28, 31] + KEYFRAMES)))
+    ax.set_yticks(ANCHORS, [f'{a:.0%}' for a in ANCHORS])
     ax.grid(alpha=.22)
     ax.legend(loc='upper left', bbox_to_anchor=(1.015, 1), fontsize=8.5, labelspacing=1.5, frameon=False)
-    ax.set_title('Each query: the same 5 reference images + one current image; no query history', fontsize=11, pad=12)
+    ax.set_title(f'Each query: the same {len(KEYFRAMES)} reference images + one current image; no query history', fontsize=11, pad=12)
     for i, (frame_index, progress) in enumerate(zip(KEYFRAMES, ANCHORS)):
         panel = fig.add_subplot(grid[1, i])
         panel.imshow(arrays[REFERENCE_ID][frame_index])
@@ -107,17 +110,18 @@ def render(result, arrays, output):
         panel.axis('off')
     step = result['training_state']['updates']
     model_label = result['training_state'].get('model', '4b').upper()
-    fig.suptitle(f'ICL {model_label} / step {step} — Close the drawer\n6 trajectories, 32 independent frame queries each', fontsize=15)
+    fig.suptitle(f'ICL {model_label} / step {step} — {result["task"]}\n6 trajectories, 32 independent frame queries each', fontsize=15)
     fig.text(.08, .06, 'Fixed reference: ' + REFERENCE_ID, fontsize=10)
-    fig.text(.08, .028, 'Progress = Σ probability × [0%, 25%, 50%, 75%, 100%]. Raw predictions; no smoothing or forced endpoints.', fontsize=10)
+    anchor_text = ', '.join(f'{a:.0%}' for a in ANCHORS)
+    fig.text(.08, .028, f'Progress = Σ probability × [{anchor_text}]. Raw predictions; no smoothing or forced endpoints.', fontsize=10)
     fig.subplots_adjust(left=.075, right=.725, top=.86, bottom=.115, hspace=.48, wspace=.12)
     for extension in ['png', 'pdf']:
-        fig.savefig(output/f'close_drawer_icl_progress.{extension}', dpi=180)
+        fig.savefig(output/f"{result.get('figure_prefix', 'close_drawer')}_icl_progress.{extension}", dpi=180)
     plt.close(fig)
     with (output/'predictions.csv').open('w') as stream:
         writer = csv.writer(stream)
         writer.writerow(['trajectory_id', 'quality_label', 'is_reference_trajectory', 'frame_index', 'progress',
-                         'prob_0', 'prob_25', 'prob_50', 'prob_75', 'prob_100'])
+                         *[f'prob_{a*100:g}' for a in ANCHORS]])
         for row in result['trajectories']:
             writer.writerows([row['id'], row['quality_label'], row['id'] == REFERENCE_ID, index, value, *probs]
                 for index, value, probs in zip(row['frame_indices'], row['progress'], row['probabilities']))
@@ -130,11 +134,29 @@ def main():
     parser.add_argument('--output', type=Path, default=ROOT/'eval_figure/output/icl_4b_step15000_close_drawer')
     parser.add_argument('--batch-size', type=int, default=8)
     parser.add_argument('--plot-only', action='store_true')
+    parser.add_argument('--task', default=TASK)
+    parser.add_argument('--reference-id', default=REFERENCE_ID)
+    parser.add_argument('--keyframes', type=int, nargs='+', default=KEYFRAMES)
+    parser.add_argument('--anchors', type=float, nargs='+', default=None)
+    parser.add_argument('--figure-prefix', default='close_drawer')
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error('batch-size must be positive')
     args.output.mkdir(parents=True, exist_ok=True)
-    rows, arrays = read_data(args.dataset_root)
+    task, reference_id, keyframes = args.task, args.reference_id, args.keyframes
+    if len(keyframes) < 2 or keyframes != sorted(set(keyframes)) or min(keyframes) < 0 or max(keyframes) >= 32:
+        parser.error('keyframes must be distinct ascending indices in [0, 31]')
+    anchors = args.anchors if args.anchors is not None else [i/(len(keyframes)-1) for i in range(len(keyframes))]
+    if len(anchors) != len(keyframes) or not all(0 <= a <= 1 for a in anchors) or any(a >= b for a,b in zip(anchors,anchors[1:])):
+        parser.error('anchors must match keyframes and increase within [0, 1]')
+    if any(abs(a-i/(len(keyframes)-1)) > 1e-8 for i,a in enumerate(anchors)):
+        parser.error('anchors must match the evenly spaced progress values in the training prompt')
+    if Path(args.figure_prefix).name != args.figure_prefix:
+        parser.error('figure-prefix must be a filename component')
+    if args.plot_only:
+        saved = json.loads((args.output/'predictions.json').read_text())
+        task, reference_id = saved['task'], saved['reference_id']
+    rows, arrays = read_data(args.dataset_root, task, reference_id)
     prediction_path = args.output/'predictions.json'
     if args.plot_only:
         result = json.loads(prediction_path.read_text())
@@ -163,16 +185,22 @@ def main():
     torch.manual_seed(42)
     model, load_report = load_icl_checkpoint(config, args.checkpoint)
     processor = AutoProcessor.from_pretrained(args.checkpoint/'processor', local_files_only=True)
-    references = [ICLCollator._pil(arrays[REFERENCE_ID][i]) for i in KEYFRAMES]
+    if len(keyframes) > config.data.max_keyframes:
+        raise ValueError('Too many reference frames for checkpoint configuration')
+    anchor_count = len(keyframes)
+    references = [ICLCollator._pil(arrays[reference_id][i]) for i in keyframes]
 
     # Verify exact training-format equivalence with a valid same-trajectory query.
-    reference_row = next(r for r in rows if r['id'] == REFERENCE_ID)
-    selected = FrameSelection(tuple(KEYFRAMES), 1, soft_target(KEYFRAMES, 1))
+    reference_row = next(r for r in rows if r['id'] == reference_id)
+    check_query = next((i for i in range(keyframes[0]+1, keyframes[-1]) if i not in keyframes), None)
+    if check_query is None:
+        raise ValueError('Need an interior non-keyframe query to verify training format')
+    selected = FrameSelection(tuple(keyframes), check_query, soft_target(keyframes, check_query))
     training_row = dict(reference_row, frames=reference_row['resolved_frames'])
     expected = ICLCollator(processor, args.dataset_root, config.data.max_keyframes, config.data.max_pixels)([
         {'samples': [{'trajectory': training_row, 'selection': selected}]}])
-    actual = build_inputs(processor, references, [ICLCollator._pil(arrays[REFERENCE_ID][1])],
-                          config.data.max_keyframes, config.data.max_pixels)
+    actual = build_inputs(processor, references, [ICLCollator._pil(arrays[reference_id][check_query])],
+                          config.data.max_keyframes, config.data.max_pixels, task)
     if set(expected) - {'labels'} != set(actual):
         raise AssertionError('Training/eval input fields differ')
     for key in actual:
@@ -187,44 +215,44 @@ def main():
     for offset in range(0, len(jobs), args.batch_size):
         batch = jobs[offset:offset+args.batch_size]
         inputs = build_inputs(processor, references, [ICLCollator._pil(arrays[uid][index]) for uid,index in batch],
-                              config.data.max_keyframes, config.data.max_pixels)
+                              config.data.max_keyframes, config.data.max_pixels, task)
         inputs = {k: v.to('cuda:0') for k,v in inputs.items()}
         with torch.inference_mode(), torch.autocast('cuda', dtype=torch.bfloat16):
             logits = model(**inputs)['logits']
         probs = logits.float().softmax(-1)
-        if not torch.isfinite(logits[:, :5]).all() or not torch.isfinite(probs).all():
+        if not torch.isfinite(logits[:, :anchor_count]).all() or not torch.isfinite(probs).all():
             raise ValueError('Nonfinite output')
-        torch.testing.assert_close(probs[:,5:], torch.zeros_like(probs[:,5:]), rtol=0, atol=0)
-        torch.testing.assert_close(probs[:,:5].sum(-1), torch.ones(len(batch),device=probs.device), rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(probs[:,anchor_count:], torch.zeros_like(probs[:,anchor_count:]), rtol=0, atol=0)
+        torch.testing.assert_close(probs[:,:anchor_count].sum(-1), torch.ones(len(batch),device=probs.device), rtol=1e-6, atol=1e-6)
         if offset == 0:
             uid, index = batch[0]
             single = build_inputs(processor, references, [ICLCollator._pil(arrays[uid][index])],
-                                  config.data.max_keyframes, config.data.max_pixels)
+                                  config.data.max_keyframes, config.data.max_pixels, task)
             with torch.inference_mode(), torch.autocast('cuda', dtype=torch.bfloat16):
                 one = model(**{k:v.to('cuda:0') for k,v in single.items()})['logits'].float().softmax(-1)
-            error = float((one[0,:5]-probs[0,:5]).abs().max())
+            error = float((one[0,:anchor_count]-probs[0,:anchor_count]).abs().max())
             if error > .02:
                 raise ValueError(f'Unexpected batch vs single-query discrepancy: {error}')
             batch_check = dict(trajectory_id=uid, frame_index=index, max_probability_difference=error,
                                tolerance=.02, passed=True)
-        values = (probs[:,:5] * torch.tensor(ANCHORS, device=probs.device)).sum(-1)
+        values = (probs[:,:anchor_count] * torch.tensor(anchors, device=probs.device)).sum(-1)
         for i, (uid,index) in enumerate(batch):
             row = collected[uid]
             row['frame_indices'].append(index)
             row['progress'].append(float(values[i]))
-            row['probabilities'].append(probs[i,:5].cpu().tolist())
-            row['logits'].append(logits[i,:5].float().cpu().tolist())
+            row['probabilities'].append(probs[i,:anchor_count].cpu().tolist())
+            row['logits'].append(logits[i,:anchor_count].float().cpu().tolist())
         print(f'PROGRESS {offset+len(batch)}/{len(jobs)} independent frame queries', flush=True)
-    result = dict(checkpoint=str(args.checkpoint.resolve()), training_state=state, dataset=SUBSET, task=TASK,
-        reference_id=REFERENCE_ID, reference_frame_indices=KEYFRAMES, anchor_progress=ANCHORS,
-        index_base=0, batch_size=args.batch_size, query_history=False, probabilities='softmax over real anchors only',
+    result = dict(checkpoint=str(args.checkpoint.resolve()), training_state=state, dataset=SUBSET, task=task,
+        reference_id=reference_id, reference_frame_indices=keyframes, anchor_progress=anchors,
+        figure_prefix=args.figure_prefix, index_base=0, batch_size=args.batch_size, query_history=False, probabilities='softmax over real anchors only',
         reference_trajectory_included=True, batch_vs_single_check=batch_check,
         frame_sha256={uid:hashlib.sha256(frames.tobytes()).hexdigest() for uid,frames in arrays.items()},
         trajectories=list(collected.values()))
     write_json(prediction_path, result)
     render(result, arrays, args.output)
-    write_json(args.output/'COMPLETE.json', dict(trajectories=6, frame_queries=192, reference_frames=KEYFRAMES,
-        progress_formula='sum(p_i * [0, 0.25, 0.5, 0.75, 1]_i)',
+    write_json(args.output/'COMPLETE.json', dict(trajectories=6, frame_queries=192, reference_frames=keyframes,
+        progress_formula=f'sum(p_i * {anchors}_i)',
         finite_predictions=True, probability_sums_verified=True, training_format_verified=True,
         batch_vs_single_check=batch_check))
     print(f'COMPLETE: {args.output}', flush=True)

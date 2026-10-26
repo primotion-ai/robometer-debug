@@ -10,6 +10,17 @@
 
 - `run_drawer_batch.py`：六条 Close the drawer 轨迹的批处理与绘图入口，默认输出位置保持不变。
 - `verify_drawer_api.py`：读取本机和 API 两组已生成的结果，校验原始分数并生成对比图；需要先在本地生成两组结果。运行 `uv run --no-sync python astra_label/verify_drawer_api.py`。
+- `run_banana_batch.py`：对六条 `Put the banana on the red plate` 轨迹使用原有 prompt，参考 `11210ee0-2e3d-4f82-9319-91b0ff5b3d0d` 的 `[0, 20, 31]`。按所选关键帧数量均分为 `[0, .5, 1]`，共用一次参考校准，再直接标注全部 192 帧。通过 `--ignore-user-config` 和 `model_provider="openai"` 固定使用官方 provider 与已保存的 ChatGPT 登录，不读取自定义 API 配置。
+
+香蕉红盘任务在项目根目录运行：
+
+```bash
+.venv/bin/python astra_label/run_banana_batch.py --prepare-only  # 仅核对数据与导出附件
+.venv/bin/python astra_label/run_banana_batch.py                 # 1 次参考校准 + 6 次标注
+.venv/bin/python astra_label/run_banana_batch.py --plot-only     # 读取原始结果重新绘图
+```
+
+默认数据根目录为 `/mnt_slow/dataset/robometer-1m`，可用 `--data-root` 修改。输出目录为 `astra_label/outputs/banana_red_plate_official_0_20_31`：`comparison.png/.pdf/.svg` 包含同一坐标系的六条曲线及三个参考图，`all_labels.csv` 保留逐帧分数与证据，`COMPLETE.json` 记录实际调用的 provider 参数、帧覆盖及原始响应一致性检查。默认同时处理两条轨迹，支持 `--workers` 与 `--output`。不平滑、插值或修改模型分数；参考轨迹也按原流程作为 query 标注。
 
 克隆仓库后，按 `api.example.json` 创建自己的 `api.local.json`，或设置 `ASTRA_LABEL_API_KEY`；不要把真实凭据写入配置模板。文中历史实验的输出文件仅存在于运行机器，不随代码仓库分发。
 
