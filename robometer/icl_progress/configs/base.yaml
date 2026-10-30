@@ -8,11 +8,40 @@ model:
   gradient_checkpointing: true
   head_dim: 256
 data:
+  backend: astra
+  labels_root: /mnt/dataset/robometer-1m-astralabel
+  # null reads labels_root/_platform/backups/latest.sqlite3, never the live DB.
+  status_backup: null
+  # Optional reusable frozen membership manifest; every run also saves its copy.
+  manifest: null
+  path_maps:
+    - old: /root/nas/dataset
+      new: /mnt/dataset
+  dataset_mix:
+    abraranwar_agibotworld_alpha_rfm_agibotworld: true
+    aliangdw_metaworld_metaworld_eval: true
+    auto_eval_rfm: true
+    fino_net: true
+    jesbu1_galaxea_rfm_galaxea_part1_r1_lite: true
+    jesbu1_galaxea_rfm_galaxea_part2_r1_lite: true
+    jesbu1_galaxea_rfm_galaxea_part3_r1_lite: true
+    jesbu1_galaxea_rfm_galaxea_part4_r1_lite: true
+    jesbu1_galaxea_rfm_galaxea_part5_r1_lite: true
+    roboarena: true
+    libero_all: true
+    rh20t_all: true
+    ood: false
+    roboreward_train: false
+  plateau_policy: random_keep_one
+  plateau_threshold: 0.01
+  current_candidates_per_round: 8
+  current_max_rounds: 5
   root: /mnt/dataset/robometer-1m
+  # Legacy temporal backend only:
   datasets: [rbm-1m-id]
   exclude_datasets: []
   exclude_sources: []
-  min_keyframes: 2
+  min_keyframes: 3
   max_keyframes: 11
   candidate_extra: 1
   max_candidate_rounds: 100

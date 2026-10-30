@@ -112,6 +112,9 @@ class ICLBatchDataset(TorchDataset):
     def __getitem__(self, index):
         rng = np.random.default_rng(np.random.SeedSequence([self.seed, self.offset + index]))
 
+        if self.cfg.get("backend", "temporal") == "astra":
+            return self._astra_batch(rng)
+
         def draw():
             source = self.sources[int(rng.choice(len(self.sources), p=self.weights))]
             pool = self.store.indices[self.split][source]
@@ -124,3 +127,50 @@ class ICLBatchDataset(TorchDataset):
 
         samples, attempts = collect_batch(draw, self.batch_size, self.cfg.max_candidate_rounds)
         return {'samples': samples, 'candidate_attempts': attempts}
+
+
+    def _astra_batch(self, rng):
+        from collections import Counter
+        from .targets import ProgressSelection, collect_progress_batch, progress_soft_target, select_progress_keys
+        stats = Counter()
+
+        def draw():
+            source = self.sources[int(rng.choice(len(self.sources), p=self.weights))]
+            pool = self.store.indices[self.split][source]
+            row = self.store.datasets[source][int(pool[int(rng.integers(len(pool)))])]
+            keys = select_progress_keys(row['progress'], self.cfg.min_keyframes, self.cfg.max_keyframes,
+                                        rng, self.cfg.plateau_policy, self.cfg.plateau_threshold)
+            if keys is None:
+                stats['invalid_icl'] += 1
+                return None
+            low, high = row['progress'][keys[0]], row['progress'][keys[-1]]
+            # Same split and task; failure trajectories are valid query sources.
+            task_pool = self.store.task_rows[self.split][(source, row['group_id'])]
+            for _ in range(self.cfg.current_max_rounds):
+                stats['query_rounds'] += 1
+                eligible = []
+                for _ in range(self.cfg.current_candidates_per_round):
+                    query_row = self.store.datasets[source][task_pool[int(rng.integers(len(task_pool)))]]
+                    query = int(rng.integers(query_row['num_frames']))
+                    progress = query_row['progress'][query]
+                    if low <= progress <= high:
+                        eligible.append((query_row, query, progress))
+                if eligible:
+                    query_row, query, progress = eligible[int(rng.integers(len(eligible)))]
+                    anchors = tuple((row['progress'][k] - low) / (high - low) for k in keys)
+                    target_progress = (progress - low) / (high - low)
+                    selection = ProgressSelection(keys, query, progress_soft_target(anchors, target_progress),
+                                                  anchors, target_progress)
+                    stats['paired_candidates'] += 1
+                    return dict(trajectory=row, query_trajectory=query_row, selection=selection, dataset_key=source)
+            stats['query_exhausted'] += 1
+            return None
+
+        samples, attempts = collect_progress_batch(draw, self.batch_size, self.cfg.max_candidate_rounds)
+        # First four counters describe all drawn candidates; final two describe
+        # only the B samples retained for training (extra valid candidates drop).
+        stats['candidate_attempts'] = attempts
+        stats['span_sum'] = sum(s['trajectory']['progress'][s['selection'].keyframes[-1]] -
+                                s['trajectory']['progress'][s['selection'].keyframes[0]] for s in samples)
+        stats['retained_samples'] = len(samples)
+        return dict(samples=samples, candidate_attempts=attempts, sampling_stats=dict(stats))

@@ -37,7 +37,22 @@ def load_config(model, overrides=()):
         raise ValueError('eval/save_steps must be nonnegative and eval_batches positive')
     if not 0 <= cfg.train.warmup_ratio <= 1 or cfg.train.learning_rate <= 0:
         raise ValueError('Require warmup_ratio in [0,1] and positive learning_rate')
-    if cfg.data.candidate_extra != 1:
+    if cfg.data.backend not in ('astra', 'temporal'):
+        raise ValueError('data.backend must be astra or temporal')
+    if cfg.data.backend == 'astra':
+        if cfg.data.min_keyframes < 3:
+            raise ValueError('Astra samples at least 3 frames before plateau removal')
+        if cfg.data.plateau_policy not in ('random_keep_one', 'keep') or not 0 < cfg.data.plateau_threshold <= 1:
+            raise ValueError('Invalid Astra plateau policy/threshold')
+        if cfg.data.current_candidates_per_round < 1 or cfg.data.current_max_rounds < 1:
+            raise ValueError('Current-frame candidates and rounds must be positive')
+        if not cfg.data.dataset_mix or not any(cfg.data.dataset_mix.values()):
+            raise ValueError('Enable at least one Astra dataset')
+        if any(type(v) is not bool for v in cfg.data.dataset_mix.values()):
+            raise ValueError('dataset_mix values must be explicit booleans')
+        if cfg.data.exclude_datasets:
+            raise ValueError('Use dataset_mix switches for Astra, not exclude_datasets')
+    if cfg.data.backend == 'temporal' and cfg.data.candidate_extra != 1:
         raise ValueError('Each batch must start with B+1 candidates')
     if cfg.model.precision not in ('bf16', 'pure_fp16'):
         raise ValueError('precision must be bf16 or pure_fp16')

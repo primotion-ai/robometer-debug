@@ -25,7 +25,7 @@ class ICLProgressModel(nn.Module):
         self.query_projection.to(dtype=dtype)
         self.scorer.to(dtype=dtype)
 
-    def forward(self, anchor_positions, query_positions, anchor_mask, labels=None, **inputs):
+    def forward(self, anchor_positions, query_positions, anchor_mask, labels=None, anchor_progress=None, sampling_stats=None, **inputs):
         outputs = self.backbone(**inputs, use_cache=False, return_dict=True)
         hidden = outputs.last_hidden_state
         batch_index = torch.arange(hidden.shape[0], device=hidden.device)
@@ -33,8 +33,12 @@ class ICLProgressModel(nn.Module):
         query = hidden[batch_index, query_positions]
         a = self.anchor_projection(anchors)
         q = self.query_projection(query)[:, None, :].expand_as(a)
-        positions = torch.arange(a.shape[1], device=a.device)[None, :].expand(a.shape[:2])
-        scale = positions / (anchor_mask.sum(-1, keepdim=True) - 1).clamp_min(1)
+        if anchor_progress is None:
+            # Historical checkpoints/evaluation callers use uniformly spaced anchors.
+            positions = torch.arange(a.shape[1], device=a.device)[None, :].expand(a.shape[:2])
+            scale = positions / (anchor_mask.sum(-1, keepdim=True) - 1).clamp_min(1)
+        else:
+            scale = anchor_progress
         features = torch.cat([a, q, a * q, scale[..., None].to(a.dtype)], dim=-1)
         logits = self.scorer(features).squeeze(-1)
         if labels is None:

@@ -134,7 +134,8 @@ class LoRATests(unittest.TestCase):
     def test_recipe_and_launchers(self):
         cfg = load_config('27b_lora')
         self.assertEqual((cfg.train.batch_size, cfg.data.workers, cfg.train.learning_rate), (16, 10, 1e-5))
-        self.assertEqual((cfg.train.max_steps, cfg.train.save_steps), (5000, 1000))
+        self.assertEqual((cfg.train.max_steps, cfg.train.save_steps), (2500, 500))
+        self.assertEqual(cfg.train.max_steps * cfg.train.warmup_ratio, 250)
         self.assertEqual(cfg.data.root, '/mnt/dataset/robometer-1m')
         self.assertIsNone(load_config('27b').model.get('lora'))
         for override in ('model.lora.target_modules=[q_proj,gate_proj]', 'model.lora.r=0', 'model.freeze_vision=false'):

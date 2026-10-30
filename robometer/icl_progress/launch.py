@@ -75,7 +75,8 @@ def main():
                     '--fsdp_offload_params', offload]
     command += ['--module', 'robometer.icl_progress.train', '--model', args.model, *runtime]
     print(f'ICL {args.mode}: {nodes}x{gpus}; rank={rank}; proxies disabled; W&B={cfg.logging.wandb}', flush=True)
-    print(f'Per-GPU batch={cfg.train.batch_size}, initial candidates={cfg.train.batch_size+1}, '
+    candidates = 2 * cfg.train.batch_size if cfg.data.backend == 'astra' else cfg.train.batch_size + 1
+    print(f'Per-GPU batch={cfg.train.batch_size}, initial candidates={candidates}, '
           f'global batch={nodes*gpus*cfg.train.batch_size*cfg.train.gradient_accumulation_steps}; '
           f'keyframes={cfg.data.min_keyframes}..{cfg.data.max_keyframes}', flush=True)
     print(shlex.join(command), flush=True)

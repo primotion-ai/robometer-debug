@@ -95,7 +95,7 @@ class ICLTests(unittest.TestCase):
                         {**records[0],'id':'partial','partial_success':.5},
                         {**records[0],'id':'short','frames_shape':[2,32,32,3]}]
             Dataset.from_list(records).save_to_disk(str(root/name/'processed_dataset'))
-            cfg=load_config('4b');cfg.data.root=str(root);cfg.data.datasets=[name];cfg.data.validation_fraction=.2
+            cfg=load_config('4b');cfg.data.backend='temporal';cfg.data.root=str(root);cfg.data.datasets=[name];cfg.data.validation_fraction=.2
             store=TrajectoryStore(cfg.data)
             a=set(store.indices['train'][name]);b=set(store.indices['validation'][name])
             self.assertFalse(a&b);self.assertEqual(a|b,set(range(100)))

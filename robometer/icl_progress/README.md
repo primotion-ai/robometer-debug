@@ -1,76 +1,157 @@
 # ICL reference-conditioned progress
 
-Independent training path on branch `codex/icl-progress`. It does not instantiate
+Independent ICL training path. It does not instantiate
 RBM heads or use preference, success, rewind, or the original progress-label
 pipeline. Existing Robometer entrypoints are unchanged.
 
-## Objective and inputs
+## Astra training (default for 4B, 27B and 27B LoRA)
 
-Each sample contains a task instruction, K ordered reference images (2–11), and
-one query image from the same successful trajectory. References can start/end
-anywhere in the trajectory. Query time is strictly inside the reference span and
-is never one of the reference frame indices. Index inequality does not guarantee
-visually distinct pictures in a stationary scene.
+The `astra` backend reads completed labels from
+`/mnt/dataset/robometer-1m-astralabel` and media from the original NPZ paths.
+`configs/base.yaml` explicitly lists all 14 imported datasets in `data.dataset_mix`.
+OOD and RoboReward Train are disabled; the other 12 are enabled. An enabled
+collection contributes only valid, completed trajectories. An empty collection
+contributes no samples. No dataset or website files are modified.
 
-Reference j defines progress j/(K-1). Between reference times ti and ti+1, alpha =
-(t-ti)/(ti+1-ti). The target distribution assigns 1-alpha and alpha to those two
-anchors, zero elsewhere. Only soft-target cross-entropy is optimized. Expected
-progress is the probability-weighted sum of the anchor progress values.
+### Fixed membership and status
 
-A shared scorer compares the query representation (after the query image) with
-each reference representation. Its output length follows K; padded anchors are
-excluded before softmax. Text explicitly labels the references and query; standard
-Qwen image boundary tokens delimit images. No new tokenizer tokens are needed.
-Timestamps, frame indices, and target progress are never supplied as model inputs.
+At startup, global rank zero copies the standalone backup
+`<labels_root>/_platform/backups/latest.sqlite3` to a temporary local file and
+reads it in immutable/read-only mode. This is a backup snapshot, not a live
+website connection. Its timestamp/availability depends on the label producer.
+`data.status_backup` can explicitly select a different standalone backup.
 
-## Data and batches
+Eligibility joins `records`, `groups`, `results`, and `workspace_hidden_groups`.
+Require `decision.status=included` and a unique completed result. Exclude hidden
+or disabled groups, pending group/trajectory returns, **any** outstanding
+`human_review` disposition (including relabel), excluded/unreviewed records,
+missing-media/source-changed records, and records without results. A resolved
+return is not sufficient by itself: a valid result must still exist. Old labels
+left by returned/excluded trajectories are never used. Missing required tables,
+ambiguous results, missing media or invalid labels stop preparation with an error.
+No website fallback or model annotation call is made.
 
-Default input is the deduplicated `rbm-1m-id` training list. Only `successful`
-rows are eligible. Conflicting partial scores below 1, and trajectories shorter
-than min_keyframes+1, are excluded. No files are removed or rewritten.
+The run saves `training_manifest.json`: exact trajectory IDs, `(dataset_id,
+group_id)` identities, instructions, original NPZ paths, label paths/hashes,
+Astra outcomes, fixed train/validation membership, source backup hash and dataset
+revisions. Current group IDs, not instruction strings, determine task identity.
+All ranks verify the same manifest hash. Every checkpoint includes a copy and
+its hash; resume **requires** that copy and never refreshes the dataset pool.
 
-One GPU batch first samples B+1 candidates, retaining the first B valid samples.
-If the entire internal non-keyframe set is empty, the candidate is rejected and
-additional candidates are sampled. An empty individual interval does not invalidate
-other intervals. Refilling is bounded (100 rounds). Metadata sampling precedes
-image decoding. Final per-GPU batch remains B, including under DDP/FSDP.
+Labels are read/validated at startup and progress arrays cached in memory;
+images are loaded only after sampling. The membership manifest does not duplicate
+images or full annotation payloads. Training assumes selected source files stay
+unchanged, as agreed; resume verifies label hashes. `frame_labels[].progress`
+is used, **not** `base_progress` or original dataset quality. Paths under
+`/root/nas/dataset` are mapped to `/mnt/dataset` by `data.path_maps`. LIBERO's
+per-original-subset paths and RH20T's merged paths use the same loader.
 
-By default, cache subsets are selected uniformly, then eligible trajectories
-uniformly within the selected subset. Set data.source_balanced=false to sample
-proportional to eligible trajectory counts instead. This is sampling with replacement;
-raw dataset counts are not batch mixture ratios.
+A stable trajectory hash holds out `data.validation_fraction=0.01`. Both ICL and
+query must belong to the same split: validation trajectories cannot leak into
+training as references or queries. Tasks without a viable success/suboptimal
+ICL in that split are reported and cannot produce samples. If validation has no
+usable ICL at all, startup fails unless evaluation is explicitly disabled.
 
-A stable hash of (dataset key, trajectory ID, split seed) holds out 1% of whole
-trajectories for validation before frame sampling. No fallback moves held-out
-trajectories into training. This is a same-trajectory ICL evaluation, not a test of
-cross-trajectory reference transfer or the old RBM OOD policy-ranking benchmark.
-Different cache rows/views may still correspond to related physical episodes.
+### Sampling and supervision
 
-Useful overrides:
+Each candidate ICL comes from an **Astra success or suboptimal** trajectory.
+Uniformly sample K in 3..11 (bounded by trajectory length), then K distinct time
+indices and sort them. Reject any decreasing selected progress sequence.
 
-- `data.exclude_datasets=[full_cache_key,...]`
-- `data.exclude_sources=[data_source,...]`
-- `data.min_keyframes=2 data.max_keyframes=11`
-- `data.validation_fraction=0.01`
-- `data.workers=10` (per GPU; 80 training workers per eight-GPU node)
-- `data.max_pixels=null` (native processor sizing; an explicit cap is optional)
-- `data.max_trajectories_per_source=null` (set a small number only for smoke tests)
+Main experiment: `data.plateau_policy=random_keep_one`. Adjacent progress gaps
+strictly below `data.plateau_threshold=0.01` form connected plateau runs, measured
+in original [0,1] progress. Keep one uniformly random frame from each run.
+Exactly 0.01 is not a plateau; chained small gaps belong to one run. Keep two or
+more surviving anchors with positive endpoint span. `[.5,.5,1]` may become
+`[.5,1]`; `[.500,.508,.516]` collapses to one point and is rejected.
+Ablation: `data.plateau_policy=keep`, retaining all sampled nondecreasing anchors.
 
-Each run writes config.yaml, dataset_summary.json and metrics.jsonl. Default
-whole-cache scan: 146,294 non-success rows + 601 short successful rows removed;
-903,405 train / 9,070 validation rows. Data or split overrides change these numbers.
+After removal, let the surviving endpoints be a,b. Query candidates are sampled
+uniformly by trajectory, then frame, from **all valid trajectories of the same
+task and split**, including failures and the ICL trajectory itself. Query indices
+may coincide with reference indices. Each round checks 8 frames without reading
+images. Choose uniformly among candidates with progress q in [a,b]. After 5
+unsuccessful rounds, discard this ICL and refill.
+
+Each per-GPU batch draws exactly **2B metadata candidates per round**, retaining
+successful ICL/query pairs while refilling. An emergency `max_candidate_rounds`
+(default 100) raises an error rather than returning a short batch or hanging.
+Impossible ICL trajectories are screened using metadata before sampling.
+`data.source_balanced=true` samples enabled datasets with usable ICL uniformly,
+then ICL trajectories uniformly; false weights datasets by ICL trajectory count.
+
+Normalize both references and query using `(p-a)/(b-a)`. For `[.5,.6,1]` and query
+`.9`, the prompt anchors are `[0%,20%,100%]`, query supervision is `.8`, and the
+soft classification target is `[0,.25,.75]`. Interpolation uses progress distance,
+never time or anchor index. For the keep ablation, mass assigned to a repeated
+progress value is shared equally among its anchors. Exact endpoints/anchors are
+valid targets. The scorer's scalar anchor feature and validation expected
+progress also use these actual normalized anchor values.
+
+Only soft-target cross-entropy is optimized. Padded anchors are masked out.
+Current-frame progress, Astra outcome, time indices and source labels never enter
+the model prompt. Reference progress is explicitly shown with the existing
+reference/query role wording. Legacy callers that omit explicit reference
+progress continue to use uniform anchor positions.
+
+Sampling logs include candidate attempts, ICL rejections, query-search failures,
+query rounds, successful candidate pairs, and the sum/count of retained spans.
+Counters cover all 2B candidates; span statistics cover only the final B samples.
+
+### Configuration and launch
+
+```bash
+# Freeze one shared pool for 4B/27B and both ablations; no image/model loading.
+.venv/bin/python -m robometer.icl_progress.astra --model 4b \
+  --output /tmp/icl_astra_manifest.json
+
+# Existing launchers now default to Astra for these models.
+RUN_NAME=icl_astra_4b bash run_scripts/icl/single.sh 4b \
+  data.manifest=/tmp/icl_astra_manifest.json
+RUN_NAME=icl_astra_27b bash run_scripts/icl/single.sh 27b \
+  data.manifest=/tmp/icl_astra_manifest.json
+
+# Keep-plateau ablation, using exactly the same membership manifest.
+RUN_NAME=icl_astra_27b_keep bash run_scripts/icl/single.sh 27b \
+  data.manifest=/tmp/icl_astra_manifest.json data.plateau_policy=keep
+
+# Exclude another collection when creating a NEW manifest/run.
+bash run_scripts/icl/single.sh 4b --dry-run data.dataset_mix.libero_all=false
+```
+
+The `/tmp` path above is a single-host example. For multi-node jobs use a shared
+persistent manifest path. Omitting `data.manifest` creates a fresh membership
+snapshot in the run directory. Different backbone/plateau recipes may reuse one
+manifest, but its dataset selection and train/validation split settings must
+match. Checkpoint resume additionally requires unchanged model/data configuration.
+
+`data.workers` remains per GPU. `data.max_pixels` controls image sizing;
+`data.max_trajectories_per_source` is a deterministic per-dataset/per-split debug
+cap and may leave too few validation references. No training is started by the
+manifest command. Existing full-size model batch capacities should be rechecked
+for this new data distribution.
+
+### Historical temporal backend
+
+`data.backend=temporal` retains successful original-cache sampling, same-trajectory
+queries, uniform prompt anchors and temporal interpolation. `data.datasets`,
+`exclude_datasets` and `candidate_extra` apply to this legacy backend, not Astra.
+397B remains on that historical backend with 2..11 references. Existing checkpoint
+inference interfaces and head tensor shapes are unchanged. Switching an old
+training checkpoint to Astra is a new experiment, not an exact-state resume.
 
 ## Presets
 
 | Model | Parallelism | Precision | Per-GPU batch | LR | Steps | Save |
 |---|---|---|---:|---:|---:|---:|
-| 4b | DDP | BF16 compute / FP32 training states | 32 | 2e-5 | 15,000 | 3,000 |
+| 4b | DDP | BF16 compute / FP32 training states | 32 | 1e-5 | 15,000 | 3,000 |
 | 27b | FSDP FULL_SHARD | BF16 compute / FP32 training states | 16 | 1e-5 | 5,000 | 1,000 |
 | 397b | FSDP FULL_SHARD | FP16 parameters, gradients, AdamW moments | 4 | 5e-6 | 2,000 | 1,000 |
 
-Per-GPU batch sizes and LRs match the current Robometer qwen4b/qwen27b/qwen397b
-recipes (including b200_base inheritance). These larger ICL batches have not yet
-been GPU-tested; the validation below used smaller batches. Each ICL sample can
+Default per-GPU batch sizes follow the Robometer qwen4b/qwen27b/qwen397b
+recipes. The 4B peak LR is now 1e-5; 27B/397B LRs are unchanged. Astra 4B was
+short-tested at batch 16/GPU on eight B200s; default batch 32 capacity has not
+been revalidated for the Astra data distribution. Each ICL sample can
 contain up to 12 images, so equal batch counts do not imply equal memory usage.
 Accumulation is
 1; cosine LR reaches zero at max_steps, with 10% warmup. Vision is frozen. 4B/27B
@@ -99,7 +180,7 @@ RUN_NAME=icl_27b_debug bash run_scripts/icl/debug.sh 27b
 
 # Fast data setup for smoke tests, retaining real cached images
 RUN_NAME=icl_4b_small bash run_scripts/icl/debug.sh 4b \
-  'data.datasets=[aliangdw_metaworld_metaworld_train]' data.min_keyframes=11
+  data.max_trajectories_per_source=100
 
 # Inspect configuration/command without keys, model loading or training
 bash run_scripts/icl/single.sh 27b --dry-run
@@ -131,10 +212,10 @@ not a claim that the node has enough memory. CPU offload requires accumulation=1
 
 ### 27B full-attention LoRA
 
-The independent `27b_lora` recipe inherits 27B's batch 16/GPU, workers 10/GPU,
-LR 1e-5, 5,000 updates, save every 1,000 and eval every 500. Data remains
-`/mnt/dataset/robometer-1m`, successful ID trajectories, 2–11 references and one
-query. LoRA uses r=256, alpha=64 (ordinary alpha/r scaling=0.25), dropout=0.05,
+The independent `27b_lora` recipe uses batch 16/GPU and workers 10/GPU,
+2,500 updates, save/evaluate every 500. Its 250-step linear warmup reaches
+LR 1e-5, followed by cosine decay to zero over the remaining 2,250 updates. The default data path now uses the Astra sampling and fixed membership
+described above (3–11 sampled references, possibly reduced to two). LoRA uses r=256, alpha=64 (ordinary alpha/r scaling=0.25), dropout=0.05,
 bias=none, no quantization. Only the exact language full-attention Q/K/V/O paths
 receive adapters: 16 layers, 64 projections, 167,772,160 adapter parameters.
 The 2,839,809 ICL head parameters also train; all original backbone parameters
@@ -155,6 +236,12 @@ RUN_NAME=icl_27b_lora_debug_001 bash run_scripts/icl/27b_lora_debug.sh
 
 # Full single-node training: four GPUs by default (W&B on global rank 0).
 RUN_NAME=icl_27b_lora_single_001 bash run_scripts/icl/27b_lora_single.sh
+
+# Astra 8-GPU training: explicitly override the four-GPU launcher default.
+# Batch 16/GPU gives global batch 128; 2,500 updates and checkpoints every 500.
+GPUS_PER_NODE=8 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+  RUN_NAME=icl_27b_lora_astralabel_001 bash run_scripts/icl/27b_lora_single.sh \
+  train.batch_size=16 data.manifest=/absolute/path/to/training_manifest.json
 
 # Platform: once per node, NNODES=2, NPROC_PER_NODE=8, WORLD_SIZE=16,
 # NODE_RANK=0..1, common MASTER_ADDR/MASTER_PORT/RUN_NAME. Global batch=256.
@@ -196,7 +283,7 @@ RUN_NAME=icl_27b_lora_16gpu_001 bash run_scripts/icl/27b_lora_multi.sh \
   train.resume=/absolute/path/to/logs/icl_27b_lora_16gpu_001/checkpoint-1000
 ```
 
-Validation: 11 CPU tests pass, including adapter/head export round-trip, frozen
+Historical LoRA validation before the Astra sampler change: 11 CPU tests passed, including adapter/head export round-trip, frozen
 parameter checks, launcher isolation, and a reduced real Qwen3.5 model's backward
 through frozen linear-attention layers with gradient checkpointing (CPU reference
 kernels). The full 27B architecture was checked on meta tensors for exact target
@@ -211,7 +298,7 @@ was 22.07 GiB/GPU (including loading). GPUs were shared with another job, so the
 25.6/24.6/5.6-second update times do not establish dedicated-node throughput.
 W&B, evaluation and checkpoint saving were disabled. Batch=16 capacity, full-size
 checkpoint saving and physical two-node communication remain unvalidated.
-Evidence: `reports/icl_lora_validation_20261021/bs2_8gpu.json`.
+Local evidence (not versioned): `reports/icl_lora_validation_20261021/bs2_8gpu.json`.
 
 ### Training state
 
@@ -236,7 +323,22 @@ RUN_NAME; existing output directories are never deleted automatically.
 
 ## Validation
 
+Astra update (2026-10-27): 23 ICL tests passed, including synthetic status-backup
+filtering, immutable membership/resume, bounded metadata sampling, plateau/tie
+handling, progress-based metrics, and the local 4B/27B processors with reduced
+real Qwen3-VL/Qwen3.5 forward/backward. Four existing benchmark model-I/O tests
+also passed, preserving legacy prompt/input compatibility. Real Astra metadata
+was read-only preflighted, with 64-sample batches filled for both splits without
+image reads. A two-GPU tiny LoRA FSDP run exercised accumulation=2, evaluation,
+checkpoint export and resume: membership stayed byte-identical even after the
+synthetic source backup was removed, and the next training loss matched exactly.
+These checks do not constitute full-size 4B/27B training or memory-capacity tests.
+
 CPU tests: `.venv/bin/python -m unittest discover -s tests/icl -v`.
+All 23 ICL tests were rerun successfully on 2026-10-30.
+Training logs, membership manifests, checkpoint outputs and dataset audit reports
+are local experiment artifacts; they are not required source files and are not
+versioned with this implementation.
 Run evidence is stored under logs/icl_validation. Real backbone smoke tests use
 short runs, local data, no W&B and no full-model checkpoint writes; the small
 FSDP integration harness separately verifies checkpoint/resume and evaluation.

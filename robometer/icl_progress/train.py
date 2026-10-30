@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import time
 from dataclasses import asdict, dataclass
 from datetime import timedelta
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import torch
 from accelerate import Accelerator
-from accelerate.utils import DataLoaderConfiguration, DistributedDataParallelKwargs, InitProcessGroupKwargs, set_seed
+from accelerate.utils import DataLoaderConfiguration, DistributedDataParallelKwargs, InitProcessGroupKwargs, broadcast_object_list, gather_object, set_seed
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 from transformers import get_cosine_schedule_with_warmup
@@ -18,7 +19,7 @@ from transformers import get_cosine_schedule_with_warmup
 from scripts.launch_b200 import disable_network_proxies
 from .config import load_config
 from .data import TrajectoryStore, ICLBatchDataset
-from .collator import ICLCollator
+from .collator import ICLCollator, SAMPLING_STAT_KEYS
 from .model import load_model
 
 
@@ -54,7 +55,9 @@ def evaluate(model, loader, accelerator):
         out = model(**batch)
         probs = out['logits'].float().softmax(-1)
         k = batch['anchor_mask'].sum(-1)
-        anchors = torch.arange(probs.shape[1], device=probs.device)[None, :] / (k[:, None] - 1)
+        anchors = batch.get('anchor_progress')
+        if anchors is None:
+            anchors = torch.arange(probs.shape[1], device=probs.device)[None, :] / (k[:, None] - 1)
         predicted = (probs * anchors).sum(-1)
         target = (batch['labels'] * anchors).sum(-1)
         hits = batch['labels'].gather(1, probs.argmax(-1, keepdim=True)).squeeze(-1) > 0
@@ -126,7 +129,33 @@ def main():
         accelerator.init_trackers(cfg.logging.project, config=OmegaConf.to_container(cfg, resolve=True),
                                   init_kwargs={'wandb': {'name': output.name}})
     log_event(accelerator, output, {'phase': 'data_loading', 'model': args.model})
-    store = TrajectoryStore(cfg.data)
+    if cfg.data.backend == 'astra':
+        from .astra import AstraTrajectoryStore, prepare_manifest
+        status = [None]
+        if accelerator.is_main_process:
+            try:
+                prepare_manifest(cfg.data, output, cfg.train.resume)
+            except Exception as exc:
+                status[0] = f'{type(exc).__name__}: {exc}'
+        broadcast_object_list(status)
+        if status[0]:
+            raise ValueError('Astra data preparation failed: ' + status[0])
+        error = None
+        try:
+            store = AstraTrajectoryStore(cfg.data, output / 'training_manifest.json')
+        except Exception as exc:
+            error = f'rank {accelerator.process_index}: {type(exc).__name__}: {exc}'
+        errors = [e for e in gather_object([error]) if e]
+        if errors:
+            raise ValueError('Astra manifest validation failed: ' + '; '.join(errors))
+        identities = gather_object([store.manifest_sha256])
+        if len(set(identities)) != 1:
+            raise ValueError('All ranks must read the same training membership manifest')
+    else:
+        store = TrajectoryStore(cfg.data)
+    # Reject an unusable validation pool before allocating the backbone.
+    if cfg.train.eval_steps > 0 and not store.indices['validation']:
+        raise ValueError('No eligible validation ICL; increase validation_fraction or disable eval_steps')
     if accelerator.is_main_process:
         store.save_summary(output / 'dataset_summary.json')
     log_event(accelerator, output, {'phase': 'model_loading', 'train_trajectories': sum(map(len, store.indices['train'].values())),
@@ -215,11 +244,13 @@ def main():
                 write_lora_export(accelerator.unwrap_model(model), state, path / 'lora_export', cfg.model)
             del state
         if accelerator.is_main_process:
+            if cfg.data.backend == 'astra':
+                shutil.copyfile(output / 'training_manifest.json', path / 'training_manifest.json')
             OmegaConf.save(cfg, path / 'icl_config.yaml')
             processor.save_pretrained(path / 'processor')
             (path / 'icl_state.json').write_text(json.dumps({**cursor.state_dict(), 'world_size': world,
                 'batch_size': cfg.train.batch_size, 'accumulation': cfg.train.gradient_accumulation_steps,
-                'model': args.model}, indent=2))
+                'model': args.model, 'manifest_sha256': getattr(store, 'manifest_sha256', None)}, indent=2))
         accelerator.wait_for_everyone()
         log_event(accelerator, output, {'phase': 'checkpoint', 'step': cursor.updates, 'path': str(path)})
 
@@ -227,11 +258,14 @@ def main():
     model.train()
     loss_sum = torch.zeros((), device=accelerator.device)
     bad_window = torch.zeros((), dtype=torch.int32, device=accelerator.device)
+    sampling_totals = torch.zeros(len(SAMPLING_STAT_KEYS), dtype=torch.float64, device=accelerator.device)
     step_start = time.monotonic()
     last_saved = -1
     for batch in loader:
         if cursor.updates >= cfg.train.max_steps:
             break
+        if 'sampling_stats' in batch:
+            sampling_totals += batch['sampling_stats'].sum(0)
         with accelerator.accumulate(model):
             outputs = model(**batch)
             loss = outputs['loss']
@@ -248,7 +282,7 @@ def main():
                 cursor.skipped_updates += 1
                 log_event(accelerator, output, {'phase': 'skipped_nonfinite', **cursor.state_dict()})
                 optimizer.zero_grad(set_to_none=True)
-                loss_sum.zero_(); bad_window.zero_()
+                loss_sum.zero_(); bad_window.zero_(); sampling_totals.zero_()
                 if cursor.skipped_updates > cfg.train.max_skipped_updates:
                     raise RuntimeError('Exceeded nonfinite update limit')
                 step_start = time.monotonic()
@@ -269,11 +303,13 @@ def main():
                 audit_fp16(model, optimizer, accelerator)
         peak = torch.tensor(torch.cuda.max_memory_allocated() / 2**30, device=accelerator.device)
         peaks = accelerator.gather(peak.reshape(1)).cpu().tolist()
+        sampling_values = accelerator.reduce(sampling_totals, reduction='sum').cpu().tolist()
+        sampling_metrics = {f'sampling/{k}': v for k, v in zip(SAMPLING_STAT_KEYS, sampling_values)}
         log_event(accelerator, output, {'phase': 'update', 'step': cursor.updates, 'train/loss': mean_loss,
                     'train/grad_norm': float(norm), 'train/lr': scheduler.get_last_lr()[0],
                     'train/seconds': time.monotonic() - step_start, 'peak_allocated_gib_by_rank': peaks,
-                    'skipped_updates': cursor.skipped_updates}, step=cursor.updates)
-        loss_sum.zero_(); bad_window.zero_()
+                    'skipped_updates': cursor.skipped_updates, **sampling_metrics}, step=cursor.updates)
+        loss_sum.zero_(); bad_window.zero_(); sampling_totals.zero_()
         if eval_loader is not None and cursor.updates % cfg.train.eval_steps == 0:
             log_event(accelerator, output, {'phase': 'eval', 'step': cursor.updates,
                        **evaluate(model, eval_loader, accelerator)}, step=cursor.updates)

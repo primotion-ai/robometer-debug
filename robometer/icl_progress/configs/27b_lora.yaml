@@ -6,3 +6,9 @@ model:
     dropout: 0.05
     bias: none
     target_modules: [q_proj, k_proj, v_proj, o_proj]
+
+train:
+  max_steps: 2500
+  learning_rate: 0.00001
+  warmup_ratio: 0.1
+  save_steps: 500

@@ -7,3 +7,8 @@ train:
   max_steps: 2000
   learning_rate: 0.000005
   save_steps: 1000
+
+# Preserve the historical 397B path; Astra training targets 4B/27B.
+data:
+  backend: temporal
+  min_keyframes: 2
