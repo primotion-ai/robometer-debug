@@ -79,6 +79,10 @@ def run_predictions(args):
         cls = ICLAdapter if args.adapter == 'icl' else OfficialAdapter
         adapter = cls(checkpoint=checkpoint, data_root=root, batch_size=args.batch_size,
                       device_map=args.device_map, base_model=run['base_model'], official_frames=args.official_frames)
+        if args.adapter == 'icl' and any(r['icl_reference'].get('explicit_progress') for r in rows):
+            adapter.report.update(input_policy='website_reference_keyframes_plus_independent_query',
+                                  reference_policy=info['reference_policy'],
+                                  anchor_progress='explicit: prompt, scorer feature and probability expectation')
         write_json(sidecar, run)
         write_json(args.output.with_suffix('.load.json'), adapter.report)
         import time

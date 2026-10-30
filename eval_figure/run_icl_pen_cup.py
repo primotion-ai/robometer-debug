@@ -58,7 +58,7 @@ def worker(args,arrays):
     from omegaconf import OmegaConf
     from transformers import AutoProcessor
     from robometer.icl_progress.collator import ICLCollator
-    from robometer.icl_progress.targets import FrameSelection,soft_target
+    from robometer.icl_progress.targets import FrameSelection,ProgressSelection,soft_target
     from eval_figure.icl_checkpoint_loader import load_icl_checkpoint
     keys=args.keyframes;reference_id=args.reference_id
     dest=args.output;dest.mkdir(parents=True,exist_ok=True)
@@ -71,20 +71,31 @@ def worker(args,arrays):
     torch.manual_seed(42)
     model,report=load_icl_checkpoint(cfg,checkpoint,min_free_gpu_mib=args.min_free_gpu_mib)
     processor=AutoProcessor.from_pretrained(checkpoint/'processor',local_files_only=True)
+    explicit_anchors=cfg.data.get('backend')=='astra'
     refs=[ICLCollator._pil(arrays[reference_id][k]) for k in keys]
     def inputs(jobs):
-        return build_inputs(processor,refs,[ICLCollator._pil(arrays[u][i]) for u,i in jobs],
-                            cfg.data.max_keyframes,cfg.data.max_pixels,TASK)
+        batch=build_inputs(processor,refs,[ICLCollator._pil(arrays[u][i]) for u,i in jobs],
+                           cfg.data.max_keyframes,cfg.data.max_pixels,TASK)
+        if explicit_anchors:
+            progress=torch.zeros(len(jobs),cfg.data.max_keyframes,dtype=torch.float32)
+            progress[:,:4]=torch.tensor(ANCHORS)
+            batch['anchor_progress']=progress
+        return batch
     probe=next(i for i in range(keys[0]+1,keys[-1]) if i not in keys)
+    selection=FrameSelection(tuple(keys),probe,soft_target(keys,probe))
+    if explicit_anchors:
+        selection=ProgressSelection(tuple(keys),probe,selection.target,tuple(ANCHORS),
+                                    sum(p*a for p,a in zip(selection.target,ANCHORS)))
     actual=inputs([(reference_id,probe)])
     expected=ICLCollator(processor,args.input_dir,cfg.data.max_keyframes,cfg.data.max_pixels)([{'samples':[
         {'trajectory':dict(task=TASK,frames=str((args.input_dir/f'{reference_id}_frames.npz').resolve())),
-         'selection':FrameSelection(tuple(keys),probe,soft_target(keys,probe))}]}])
+         'selection':selection}]}])
     assert set(actual)==set(expected)-{'labels'}
     for key in actual:
         torch.testing.assert_close(actual[key],expected[key],rtol=0,atol=0)
     assert actual['image_grid_thw'].tolist()==[[1,16,20]]*5
-    report.update(collator_exact_training_equivalence=True,image_grid_thw=actual['image_grid_thw'].tolist())
+    report.update(collator_exact_training_equivalence=True,image_grid_thw=actual['image_grid_thw'].tolist(),
+                  explicit_anchor_progress=explicit_anchors)
     write_json(dest/'checkpoint_load_report.json',report)
     print('Strict checkpoint load and training-format equivalence passed',flush=True)
     def predict(jobs):
@@ -111,7 +122,7 @@ def worker(args,arrays):
             row['probabilities'].append(probs[j].tolist());row['logits'].append(logits[j].tolist())
         print(f'PROGRESS {offset+len(batch)}/96',flush=True)
     result=dict(checkpoint=str(checkpoint),training_state=state,task=TASK,reference_id=reference_id,reference_frame_indices=keys,
-        anchor_progress=ANCHORS,index_base=0,batch_size=args.batch_size,query_history=False,training_format_verified=True,
+        anchor_progress=ANCHORS,explicit_anchor_progress=explicit_anchors,index_base=0,batch_size=args.batch_size,query_history=False,training_format_verified=True,
         batch_vs_single_check=check,frame_sha256={uid:hashlib.sha256(a.tobytes()).hexdigest() for uid,a in arrays.items()},
         trajectories=list(collected.values()),image_size_width_height=[320,256])
     audit(result,arrays,checkpoint,args.batch_size,reference_id,keys)

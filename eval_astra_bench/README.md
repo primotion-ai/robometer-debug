@@ -2,6 +2,31 @@
 
 两阶段：各模型先生成每条轨迹 32 个进度值，再在同一份冻结帧对上比较 `lt / eq / gt`。
 
+## 当前评测：网页 Robometer OOD r6（2026-10-27）
+
+新版使用 `/mnt/dataset/robometer-1m-astralabel/` 中网页 Robometer OOD 的有效最终标签，协议 `v017_equal_remap_exp_r6`。冻结配置是 `fixtures/ood_web_r6_v1/benchmark.json`；旧版本仅用于历史结果，不混合比较分数。
+
+- 排除全部 68 条毛巾轨迹，剩余 502 条轨迹、40 个任务、16,064 帧。
+- 固定帧对沿用上一版的端点和 ID，但逐对核对网页 task group / reference scale 并重新计算标准关系；同轨迹 16,064 对，跨轨迹 10,752 对，阈值仍为 0.1。跨轨迹抽样保留历史分层，因此并非每个新任务恰好 256 对。
+- 每个任务使用网页 A 的 `reference_trajectory_id` 和 `mapping` 中的关键帧及 `progress`，不使用 `base_progress`。26 个任务用 5 帧、7 个用 4 帧、7 个用 6 帧。参考轨迹本身仍参与计分。
+- 这些 r6 映射关键帧的 progress 恰好等间距，但时间下标不均匀。推理显式传入每个参考的实际 progress，同时用于训练同款 prompt、模型 scorer 的数值特征和概率期望解码，支持以后出现的非均匀进度。
+- 所有 40 条网页参考均由 Astra 判为成功，关键帧进度与参考轨迹最终标签一致且覆盖 [0,1]。不对查询预测做每轨迹归一化、平滑或单调修正。
+- 准备阶段只读本地平台备份，校验与数据目录镜像状态一致，检查退回/人工排除、标签哈希及全部 16,064 张图片哈希。冻结标签与参考保存到 `outputs/ood_web_r6_snapshot_20261027/`；图片继续读取网页归档中的原文件，推理期间不查询网站。
+
+重建到新的空目录：
+
+```bash
+.venv/bin/python -m eval_astra_bench.prepare_web_ood \
+  --labels-root /mnt/dataset/robometer-1m-astralabel \
+  --pair-template eval_astra_bench/fixtures/ood_equal_keyframes_v1 \
+  --output eval_astra_bench/fixtures/ood_web_r6_v1 \
+  --data-output eval_astra_bench/outputs/ood_web_r6_snapshot_20261027
+```
+
+本轮测试 `logs/icl_4b_astralabel_001/checkpoint-{3000,6000,9000,12000,15000}`，显示为 **ICL 4B AstraLabel**。训练清单与 OOD 轨迹 ID 交集为 0。任务提交到 tmux `astra_icl4b_web_ood_20261027`，GPU 0–4 各跑一个 checkpoint，每进程 8 个 CPU 核、8 个读图线程、2 批预加载，query batch size 32。
+
+结果目录：`outputs/icl_4b_astralabel_web_ood_20261027/`。先运行 3 条轨迹的真实权重冒烟测试，通过后自动启动并行队列、校验完整预测并生成 `summary.json/csv`、各 checkpoint 的 `scores/` 与 `by_task/`。`plan.json` 保存命令、代码指纹、训练清单哈希；`status.json` 保存进度。
+
 ## 独立预测入口：每模型 8 核与预加载
 
 后续单模型运行使用 `python -m eval_astra_bench.predict`。ICL 4B、27B 和官方 4B 共用这个入口；每个进程自行读取与解码图像，不依赖公共预热进程。
@@ -12,7 +37,7 @@
 - `--io-workers 8`：进程内 8 个 PNG 读取与 RGB 解码线程。
 - `--prefetch-batches 2`：在当前批之外提前读取后面 2 批，和 GPU 推理重叠；`0` 关闭提前加载，但保留批内并行读取。ICL 一批为一条轨迹（32 个 query 帧），官方一批为 `--batch-size` 条轨迹；不会把整个数据集预先解码。
 - `--cpu-slot`：默认从 `CUDA_VISIBLE_DEVICES` 的第一个数字 GPU 编号选择 CPU 核分组。GPU 0～7 分别使用互不重叠的 8 核分组；使用 GPU UUID、受限 cpuset 或自定义并行方式时显式指定 slot，所有并行进程保持相同 `--cpu-cores`。当前可用核不足时直接报错。
-- ICL 的五张参考图在每个进程内缓存，查询帧按 manifest 顺序交付；官方只加载本模式需要的 8 / 16 / 32 帧，保持原插值规则。
+- ICL 的参考图在每个进程内缓存，查询帧按 manifest 顺序交付；官方只加载本模式需要的 8 / 16 / 32 帧，保持原插值规则。
 
 例如单独测试一个 ICL 检查点：
 
@@ -32,7 +57,7 @@ ICL 27B 只需更换检查点和 model-id。官方 4B 使用 `--adapter official
 
 正在执行的 `all_ckpts_20261018` 队列继续使用锁定的旧入口 `python -m eval_astra_bench predict`，避免更改代码指纹使待运行任务被拒绝。新入口的 PNG 并发、预取边界、异常传播、CPU 分组及与旧推理路径的等价性由 `test_prefetch.py` 覆盖。
 
-## 当前冻结协议
+## 历史冻结协议：ood_v1
 
 `fixtures/ood_v1/benchmark.json` 记录完整配置、数据版本、排除名单和内容哈希。
 
@@ -254,3 +279,19 @@ LoRA 运行身份额外记录导出文件和 processor 的 SHA256、基座元数
 展示名称 **ICL 27B 4GPU** 指训练目录 `logs/icl_27b_lora_4gpu_001`，训练 world size=4；与此前 `icl_27b_lora_16gpu_001` 区分。评测检查点为 1000、2000、3000、4000、5000，独立进程并行使用 GPU 0～4。推理入口、BF16 autocast、FP32 权重、五帧 ICL、batch size 32、每进程 8 核/8 读线程/两批预取均与此前 LoRA 评测一致。
 
 tmux：`astra_icl27b_4gpu_20261026`。输出目录 `outputs/icl_27b_4gpu_equal_keyframes_20261026/`；`status.json` 为进度，`logs/` 为各检查点日志。每项完成后自动计分，全部完成后输出 `summary.csv`、`summary.md`、逐任务明细，并生成包含此前 17 组结果的 `comparison_all_models.csv` / `.json`。沿用 `fixtures/ood_equal_keyframes_v1` 的固定 502 条轨迹、26,816 个帧对、0.1 阈值及全来源毛巾排除规则。
+
+## 网页 r6：历史模型与官方模型重测（2026-10-27）
+
+`outputs/baselines_web_ood_20261027/plan.json` 定义 22 个重新推理任务：官方 4B full32（batch size 8）及 uniform8 插值（batch size 32）、ICL 4B 的五个 checkpoint、ICL 27B 全参的五个 checkpoint、ICL 27B LoRA 16GPU 与 4GPU 各五个 checkpoint。全部使用 `fixtures/ood_web_r6_v1`，ICL 使用同一组网页参考关键帧，query batch size 32。40 个任务的输入对话已逐项核对，与旧训练 prompt 格式完全一致。
+
+提交 tmux `astra_baselines_web_ood_20261027`，GPU 0–7 各运行一个进程，按计划顺序领取下一任务；每进程 8 个物理 CPU 核、8 个读图线程、2 批预加载。进程的 CPU slot 自动取实际 GPU 编号，避免后续任务补位时核心重叠。权重使用单卡加载，LoRA 使用已有 portable adapter/head export。
+
+每项结束自动验证完整性并评分，全部成功后输出 `summary.json/csv`、`by_task/`。随后 `finalize_report.py` 校验 benchmark ID、预测文件哈希和分数，再合并本轮 22 组与此前 AstraLabel 4B 的 5 组，生成 `comparison_all_models.json/csv/md`，共 27 组。失败详情保存在 `status.json` 和每项日志中，不混入旧 bench 的历史分数。
+
+## 网页 r6：ICL 27B LoRA AstraLabel（2026-10-27）
+
+`logs/icl_27b_lora_astralabel_001` 的 checkpoint 500、1000、1500、2000、2500 使用相同 `fixtures/ood_web_r6_v1` 评测，显示名为 **ICL 27B LoRA AstraLabel**。已核对 portable LoRA/head 导出、模型配置与训练清单哈希，训练与 OOD 轨迹 ID 交集为 0。
+
+队列：`outputs/icl_27b_lora_astralabel_web_ood_20261027/plan.json`；tmux：`astra_icl27b_lora_web_ood_20261027`。本次机器可见 4 张 B200，GPU 0–3 并行领取任务，最后一个 checkpoint 自动补位；每进程 CPU 8 核、8 个图像读取线程、预加载 2 批、query batch size 32。
+
+完成后自动生成本轮 `summary.json/csv` 和各 checkpoint 的 `scores/`；再校验并合并此前两轮结果，输出 `comparison_all_models.json/csv/md`，共 32 组，同轨迹、跨轨迹和总体分数均基于同一网页 r6 benchmark。

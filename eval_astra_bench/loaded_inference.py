@@ -12,22 +12,27 @@ from .core import REFERENCE_PROGRESS, validate_progress
 def predict_icl(adapter, loaded):
     import torch
     result = []
+    ref = loaded.row['icl_reference']
+    count = len(loaded.references)
+    progress = ref.get('progress', REFERENCE_PROGRESS)
+    validate_progress(list(progress), count)
+    kwargs = {'reference_progress': progress} if ref.get('explicit_progress') else {}
     for start in range(0, len(loaded.images), adapter.batch_size):
         inputs = build_icl_inputs(adapter.processor, loaded.row['instruction'], loaded.references,
                                   loaded.images[start:start+adapter.batch_size],
-                                  adapter.cfg.data.max_keyframes, adapter.cfg.data.max_pixels)
+                                  adapter.cfg.data.max_keyframes, adapter.cfg.data.max_pixels, **kwargs)
         inputs = {k:v.to('cuda:0') for k,v in inputs.items()}
         if adapter.cfg.model.precision == 'pure_fp16':
             inputs = {k:(v.half() if v.is_floating_point() else v) for k,v in inputs.items()}
         context = torch.autocast('cuda', dtype=torch.bfloat16) if adapter.cfg.model.precision == 'bf16' else nullcontext()
         with torch.inference_mode(), context:
             logits = adapter.model(**inputs)['logits'].float()
-        if not torch.isfinite(logits[:, :5]).all():
+        if not torch.isfinite(logits[:, :count]).all():
             raise ValueError('Nonfinite ICL logits')
         probabilities = logits.softmax(-1)
-        if not torch.allclose(probabilities[:, 5:], torch.zeros_like(probabilities[:, 5:])):
+        if not torch.allclose(probabilities[:, count:], torch.zeros_like(probabilities[:, count:])):
             raise ValueError('Nonzero padded anchor probability')
-        values = (probabilities[:, :5] * torch.tensor(REFERENCE_PROGRESS, device=logits.device)).sum(-1)
+        values = (probabilities[:, :count] * torch.tensor(progress, device=logits.device)).sum(-1)
         result.extend(values.cpu().tolist())
     validate_progress(result)
     return result

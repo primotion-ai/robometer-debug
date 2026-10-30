@@ -6,14 +6,14 @@ from pathlib import Path
 from .core import REFERENCE_PROGRESS, uniform_indices, validate_progress
 
 
-def build_icl_inputs(processor, task, references, queries, max_keyframes, max_pixels):
+def build_icl_inputs(processor, task, references, queries, max_keyframes, max_pixels, reference_progress=None):
     import torch
     from qwen_vl_utils import process_vision_info
     from robometer.icl_progress.collator import build_conversation
     if max_keyframes < len(references):
-        raise ValueError('Checkpoint max_keyframes is smaller than five')
+        raise ValueError('Checkpoint max_keyframes is smaller than the reference count')
     processor.tokenizer.padding_side = 'right'
-    conversations = [build_conversation(task, references, q, max_pixels) for q in queries]
+    conversations = [build_conversation(task, references, q, max_pixels, reference_progress) for q in queries]
     texts = [processor.apply_chat_template(c, tokenize=False, add_generation_prompt=False) for c in conversations]
     images, _ = process_vision_info(conversations, image_patch_size=processor.image_processor.patch_size)
     inputs = processor(text=texts, images=images, padding=True, truncation=False,
@@ -24,11 +24,15 @@ def build_icl_inputs(processor, task, references, queries, max_keyframes, max_pi
     for i in range(len(queries)):
         ends = torch.nonzero(inputs['input_ids'][i] == end_token, as_tuple=False).flatten()
         if len(ends) != len(references) + 1:
-            raise ValueError('Expected five reference images followed by one query image')
+            raise ValueError('Expected reference images followed by one query image')
         positions[i, :len(references)] = ends[:len(references)]
         mask[i, :len(references)] = True
     inputs.update(anchor_positions=positions, anchor_mask=mask,
                   query_positions=inputs['attention_mask'].sum(-1) - 1)
+    if reference_progress is not None:
+        scale = torch.zeros(len(queries), max_keyframes, dtype=torch.float32)
+        scale[:, :len(references)] = torch.tensor(reference_progress, dtype=torch.float32)
+        inputs['anchor_progress'] = scale
     return dict(inputs)
 
 
@@ -179,26 +183,10 @@ class ICLAdapter:
             self.reference_cache[uid] = read_images(self.root, ref['image_paths'])
         references = self.reference_cache[uid]
         queries = read_images(self.root, row['image_paths'])
-        result = []
-        for start in range(0, len(queries), self.batch_size):
-            inputs = build_icl_inputs(self.processor, row['instruction'], references,
-                                      queries[start:start+self.batch_size], self.cfg.data.max_keyframes,
-                                      self.cfg.data.max_pixels)
-            inputs = {k:v.to('cuda:0') for k,v in inputs.items()}
-            if self.cfg.model.precision == 'pure_fp16':
-                inputs = {k:(v.half() if v.is_floating_point() else v) for k,v in inputs.items()}
-            context = torch.autocast('cuda', dtype=torch.bfloat16) if self.cfg.model.precision == 'bf16' else nullcontext()
-            with torch.inference_mode(), context:
-                logits = self.model(**inputs)['logits'].float()
-            if not torch.isfinite(logits[:, :5]).all():
-                raise ValueError('Nonfinite ICL logits')
-            probabilities = logits.softmax(-1)
-            if not torch.allclose(probabilities[:, 5:], torch.zeros_like(probabilities[:, 5:])):
-                raise ValueError('Nonzero padded anchor probability')
-            values = (probabilities[:, :5] * torch.tensor(REFERENCE_PROGRESS, device=logits.device)).sum(-1)
-            result.extend(values.cpu().tolist())
-        validate_progress(result)
-        return result
+        from .loaded_inference import predict_icl
+        from .prefetch import LoadedRow
+        return predict_icl(self, LoadedRow(row, queries, references, list(range(len(queries)))))
+
 
 
 class OfficialAdapter:
