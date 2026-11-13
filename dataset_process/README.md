@@ -174,3 +174,61 @@ all_task_rows = ds.select(indices['task_indices'][task])
 搬迁时复制完整 `rh20t_all` 目录并保持目录名，在新机器上将
 `ROBOMETER_PROCESSED_DATASETS_PATH` 设置为其父目录。`frames_path` 是原始视频的
 溯源字段，加载帧使用相对路径字段 `frames`，embedding 使用 `embeddings_path`。
+
+## OOD 成功轨迹前半段扩增
+
+`augment_ood_half.py` 使用冻结 `ood_web_r6_v1` 中 Astra `success` 的 259 个 ID，
+只扩增 `/mnt/dataset/robometer-1m` 内对应的六个子集，排除毛巾和未进入 bench 的轨迹。
+默认仅输出计划；首次执行扩增时运行：
+
+```bash
+.venv/bin/python -m dataset_process.augment_ood_half
+.venv/bin/python -m dataset_process.augment_ood_half --apply
+```
+
+新 ID 为 `<parent_id>-half`，保留存储帧 0–15，质量暂定 `suboptimal`，
+`partial_success` 保持空值。NPZ 和逐帧 DINOv2 embedding 同步截取前 16 帧，
+文本 embedding 保留。新行追加到原行之后，原行和原始资产不变；
+更新 Arrow、索引和子集总数，保持原 schema。新行 `frames_path` 为空，
+父轨迹原始 MP4 路径保存在 `augmentation_half.json` 中。
+
+每个子集的 `augmentation_half.json` 保存父子 ID、行号、任务 ID、截取范围及哈希。
+被替换的元数据和执行日志存放在 `/mnt/dataset/.robometer-ood-half-backups/<run>/`。
+全部数据先在该目录构建并逐项验证，再发布；发布失败时恢复原元数据。
+重复执行遇到已有 `-half` ID 会拒绝写入，不会重复追加。
+此操作不更新网页 Astra 数据、慢盘 OOD 副本或冻结评测清单；新轨迹暂不进入原 r6 计分。
+
+## RoboFAC 导入
+
+`convert_robofac.py` 从官方 QA 提取 instruction 与二元成功判定，不直接采用存在冲突的
+仿真 episode JSON `success`。真实视频路径经过校验，历史路径仅在文件名唯一时回退匹配。
+
+固定种子 `20261106`，真机每任务抽 5 成功、15 失败，仅 above；仿真排除 ToolsTask，
+按 `domain + canonical family + exact instruction` 分组，仅保留成功数 >2 且失败数 >4
+的任务，每任务抽 2 成功、3 失败。最终 50 个任务、340 条轨迹，118 成功、222 失败。
+同种子在输入遍历顺序变化时仍选出相同轨迹；UUID 由源视频相对路径稳定生成。
+
+```bash
+.venv/bin/python -m dataset_process.convert_robofac
+# 先将脚本 MODELS 中固定版本的 DINOv2 与 MiniLM 缓存到 Hugging Face 本地缓存。
+HF_HUB_OFFLINE=1 .venv/bin/python -m dataset_process.convert_robofac --apply --device cuda:0
+.venv/bin/python -m unittest dataset_process.test_convert_robofac -v
+```
+
+目标为 `/mnt/dataset/robometer-1m/RoboFAC`。默认只输出计划，目标已存在时拒绝覆盖。
+视频按 `rint(linspace(0,N-1,32))` 取帧，包含首尾，保留原始分辨率，存 RGB uint8 NPZ。
+头信息与实际解码帧数不符、少于 32 帧或抽取失败均中止，不静默替换抽样结果。
+使用现有预处理同款 DINOv2-base / all-MiniLM-L12-v2 生成视频和文本 embeddings，
+`lang_vector` 同步保存 MiniLM 文本向量。源视频仍保留在原始下载目录。
+
+除标准 `processed_dataset/`、`frames/`、`embeddings/`、`dataset_info.json` 和
+`index_mappings.json` 外，保存 `selection_config.json`、`tasks.json`、
+`trajectory_manifest.json`、`source_qa_checksums.json`、`task_id_indices.json` 和校验结果。
+轨迹清单按 Arrow 行顺序保存源视频路径、原始 ID、QA 依据、抽帧下标、时间戳和校验和。
+`tasks.json` 保留配额不足的任务及其可用数量；ToolsTask 在分组前直接排除。
+
+Arrow 保留原 instruction 于 `task`，额外提供 `task_id`、`domain`、`task_family`。
+其中 4 条 instruction 同时出现在真机与仿真，因此有 50 个任务 ID、46 条不同文本。
+标准 `index_mappings.json` 延续原加载器按 instruction 建索引的约定；如需严格保持
+真机/仿真任务独立，使用 `task_id_indices.json`，不要仅按 `task` 文本分组。
+全部资产、索引和来源元数据通过校验后才将临时目录发布为最终目录。
