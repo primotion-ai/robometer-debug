@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 
-def load_icl_lora(checkpoint, *, device_map='single', base_model=None):
+def load_icl_lora(checkpoint, *, device_map='single', base_model=None, max_gpu_weight_gib=32):
     import torch
     from omegaconf import OmegaConf
     from transformers import AutoProcessor
@@ -17,8 +17,8 @@ def load_icl_lora(checkpoint, *, device_map='single', base_model=None):
     state = json.loads((checkpoint/'icl_state.json').read_text())
     if cfg.model.name != '27b_lora' or state['model'] != cfg.model.name or cfg.model.precision != 'bf16':
         raise ValueError('Expected matching BF16 ICL 27B LoRA training configuration')
-    if device_map != 'single':
-        raise ValueError('LoRA evaluation uses one independent checkpoint per GPU; select device-map single')
+    if device_map not in ('single', 'auto'):
+        raise ValueError('device_map must be single or auto')
     if not torch.cuda.is_available():
         raise RuntimeError('ICL LoRA inference requires CUDA')
     export = checkpoint/'lora_export'
@@ -48,14 +48,42 @@ def load_icl_lora(checkpoint, *, device_map='single', base_model=None):
     if any(t.is_meta for t in list(model.parameters())+list(model.buffers())):
         raise ValueError('Unmaterialized LoRA model tensors')
     size = sum(p.numel()*p.element_size() for p in model.parameters())
-    if size > torch.cuda.mem_get_info(0)[0]-8*2**30:
-        raise RuntimeError('Insufficient GPU memory for FP32 base plus activation reserve')
-    model.eval().requires_grad_(False).to('cuda:0')
+    model.eval().requires_grad_(False)
+    placement = {'': 0}
+    if device_map == 'single':
+        if size > torch.cuda.mem_get_info(0)[0]-8*2**30:
+            raise RuntimeError('Insufficient GPU memory for FP32 base plus activation reserve')
+        model.to('cuda:0')
+    else:
+        from accelerate import infer_auto_device_map, dispatch_model
+        from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+        if max_gpu_weight_gib <= 0:
+            raise ValueError('max_gpu_weight_gib must be positive')
+        # Budget for FP32 parameters plus BF16 autocast copies and activations.
+        memory = {i: int(min(max_gpu_weight_gib*2**30,
+                            max(0, torch.cuda.mem_get_info(i)[0]-12*2**30)/1.6))
+                  for i in range(torch.cuda.device_count())}
+        memory['cpu'] = 0
+        placement = infer_auto_device_map(model, max_memory=memory, dtype=torch.float32,
+            no_split_module_classes=['Qwen3_5DecoderLayer', 'Qwen3_5VisionModel'])
+        if any(str(v) in ('cpu', 'disk') for v in placement.values()):
+            raise RuntimeError('Insufficient GPU memory within the requested weight budgets')
+        if '' not in placement:
+            for head in ('anchor_projection', 'query_projection', 'scorer'):
+                for key in list(placement):
+                    if key == head or key.startswith(head+'.'):
+                        del placement[key]
+                placement[head] = 0
+        print(f'GPU weight budgets (bytes): {memory}; placement: {placement}', flush=True)
+        model = dispatch_model(model, device_map=placement, main_device=torch.device('cuda:0'))
+        # The ICL head indexes the returned hidden states using GPU-0 positions.
+        add_hook_to_module(model.backbone, AlignDevicesHook(execution_device='cuda:0', io_same_device=True), append=True)
     processor = AutoProcessor.from_pretrained(checkpoint/'processor',local_files_only=True)
     report = dict(checkpoint=str(checkpoint),model=cfg.model.name,format='frozen_base_plus_lora_export_and_icl_head',
                   base_model=str(Path(cfg.model.path).resolve()),parameter_dtype='torch.float32',
                   compute_autocast='bfloat16',training_state=state,lora_audit=model.lora_audit,
                   export_tensors_verified_exactly=counts,missing_keys=[],unexpected_keys=[],
-                  device_map={'':0},input_policy='five_reference_images_plus_independent_query')
+                  device_map=placement,input_policy='fixed_reference_images_plus_independent_query',
+                  max_gpu_weight_gib=max_gpu_weight_gib if device_map=='auto' else None)
     print(f'Loaded and verified LoRA/head: {counts}; weights={size/2**30:.2f} GiB',flush=True)
     return model,processor,cfg,report
