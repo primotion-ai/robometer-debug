@@ -13,3 +13,7 @@ logs/
 /logs
 wandb/
 memory_log_rank*.txt
+
+# Local figures and generated reports
+/eval_figure/
+reports/
