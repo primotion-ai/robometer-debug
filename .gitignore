@@ -17,3 +17,8 @@ memory_log_rank*.txt
 # Local figures and generated reports
 /eval_figure/
 reports/
+mech_interp/outputs/
+mech_interp/report/
+
+# Agent local skills
+/skills/
