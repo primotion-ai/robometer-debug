@@ -1,0 +1,18 @@
+# Inherits base.yaml and 4b.yaml; full-attention Q/K/V/O LoRA on Qwen3.5-4B.
+model:
+  lora:
+    r: 128
+    alpha: 256
+    dropout: 0.05
+    bias: none
+    target_modules: [q_proj, k_proj, v_proj, o_proj]
+
+train:
+  # Benchmarked on 2xB200: bs=16, grad_accum=8 => global batch 256 (~43 GiB peak/GPU, ~20.6s/step).
+  batch_size: 16
+  gradient_accumulation_steps: 8
+  max_steps: 15000
+  learning_rate: 0.00001
+  warmup_ratio: 0.1
+  save_steps: 3000
+  eval_steps: 500

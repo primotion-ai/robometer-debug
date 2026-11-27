@@ -149,9 +149,9 @@ class LoRATests(unittest.TestCase):
         multi = subprocess.check_output(['bash', 'run_scripts/icl/27b_lora_multi.sh', '--dry-run'], env=env, text=True)
         self.assertIn('--num_processes 16 --num_machines 2 --machine_rank 1', multi)
         debug = subprocess.check_output(['bash', 'run_scripts/icl/27b_lora_debug.sh', '--dry-run',
-                                         'logging.wandb=true'], env=env, text=True)
+                                         'logging.swanlab=true'], env=env, text=True)
         self.assertIn('Per-GPU batch=16', debug)
-        self.assertIn('W&B=False', debug)
+        self.assertIn('SwanLab=False', debug)
         self.assertNotIn('data.workers=2', debug)
 
 

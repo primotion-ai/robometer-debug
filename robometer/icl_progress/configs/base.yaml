@@ -7,16 +7,25 @@ model:
   freeze_vision: true
   gradient_checkpointing: true
   head_dim: 256
+  loss:
+    progress_weight: 1.0
+    lm_weight: 0.5
+    memory_op_weight: 0.5
+    memory_drop_weight: 0.5
+    memory_focal_gamma: 2.0
+    lm_chunk_size: 1024
 data:
   backend: astra
-  labels_root: /mnt/dataset/robometer-1m-astralabel
-  # null reads labels_root/_platform/backups/latest.sqlite3, never the live DB.
-  status_backup: null
+  labels_root: /mnt_slow/wangchunfeng/project/progress_studio_V2/runtime/labels
+  # Reads the consistent on-disk SQLite backup, never the live DB.
+  status_backup: /mnt_slow/wangchunfeng/project/progress_studio_V2/runtime/backups/latest.sqlite3
   # Optional reusable frozen membership manifest; every run also saves its copy.
   manifest: null
   path_maps:
     - old: /root/nas/dataset
       new: /mnt/dataset
+    - old: /root/hunshannas
+      new: /mnt_slow
   dataset_mix:
     abraranwar_agibotworld_alpha_rfm_agibotworld: true
     aliangdw_metaworld_metaworld_eval: true
@@ -32,6 +41,18 @@ data:
     rh20t_all: true
     ood: false
     roboreward_train: false
+  cot:
+    enabled: true
+    cache_dir: logs/v2_cot_cache
+    fast_mode_prob: 0.1
+    memory_dropout_prob: 0.1
+    max_memory: 4
+    rtc_prior_prob: 0.6
+    rtc_window: 5
+    rtc_max_frames: 2
+    rtc_noise_prob: 0.5
+    rtc_noise_std: 0.03
+    instruction_augment: true
   plateau_policy: random_keep_one
   plateau_threshold: 0.01
   current_candidates_per_round: 8
@@ -48,7 +69,7 @@ data:
   validation_fraction: 0.01
   split_seed: 20261008
   source_balanced: true
-  # Per GPU/rank: 10 training workers -> 80 per eight-GPU node.
+  # Per GPU/rank: 10 training workers.
   workers: 10
   # null follows the backbone processor's native image sizing.
   max_pixels: null
@@ -70,5 +91,5 @@ train:
   output_dir: logs/icl_progress
   resume: null
 logging:
-  wandb: true
-  project: robometer-icl-progress
+  swanlab: true
+  project: robometer-icl-progress-cot

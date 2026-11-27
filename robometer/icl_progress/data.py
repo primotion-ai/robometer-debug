@@ -1,6 +1,5 @@
 """Metadata-only success filtering and deterministic, prebatched ICL sampling."""
 import hashlib
-import json
 from pathlib import Path
 
 import numpy as np
@@ -78,22 +77,20 @@ class TrajectoryStore:
             self.summary.append(counts)
             for split, indices in [('train', train), ('validation', validation)]:
                 if indices:
-                    self.indices[split][name] = np.asarray(indices, dtype=np.int64)
+                    self.indices[split][name] = indices
             if train or validation:
                 self.datasets[name] = ds
         if not self.indices['train']:
-            raise ValueError('No eligible successful training trajectories remain')
+            raise ValueError('No eligible training trajectories found')
 
     def save_summary(self, output):
-        Path(output).write_text(json.dumps(self.summary, ensure_ascii=False, indent=2) + '\n')
+        import json
+        Path(output).write_text(json.dumps(self.summary, indent=2) + '\n')
 
 
 class ICLBatchDataset(TorchDataset):
-    """One item is one GPU's complete B-sample batch, before image decoding.
+    """One item is one complete GPU batch, so candidate refills stay per batch."""
 
-    A sequential outer DataLoader uses batch_size=1. Accelerate shards these
-    complete batches across ranks (split_batches=False), preserving refill size.
-    """
     def __init__(self, store, cfg, batch_size, length, seed, split='train', offset=0):
         self.store, self.cfg = store, cfg
         self.batch_size, self.length, self.seed = batch_size, length, seed
@@ -112,7 +109,7 @@ class ICLBatchDataset(TorchDataset):
     def __getitem__(self, index):
         rng = np.random.default_rng(np.random.SeedSequence([self.seed, self.offset + index]))
 
-        if self.cfg.get("backend", "temporal") == "astra":
+        if self.cfg.get('backend', 'temporal') == 'astra':
             return self._astra_batch(rng)
 
         def draw():
@@ -128,11 +125,84 @@ class ICLBatchDataset(TorchDataset):
         samples, attempts = collect_batch(draw, self.batch_size, self.cfg.max_candidate_rounds)
         return {'samples': samples, 'candidate_attempts': attempts}
 
+    def _build_cot_payload(self, row, query_row, keys, query, low, high, rng, cot_cfg):
+        is_train = self.split == 'train'
+        if is_train and cot_cfg.instruction_augment and hasattr(self.store, 'get_instructions'):
+            bank = self.store.get_instructions(query_row)
+            if len(bank) == 1:
+                bank = self.store.get_instructions(row)
+            task_text = bank[int(rng.integers(len(bank)))]
+        else:
+            task_text = row['task']
+
+        # Training-time RTC: avoid t=0 leakage; 40% no prior, 60% 1-2 frames from [max(0, t-5)..t-1].
+        recent_indices = ()
+        recent_progress = ()
+        if query > 0 and rng.random() < float(cot_cfg.rtc_prior_prob):
+            win_start = max(0, query - int(cot_cfg.rtc_window))
+            candidates = list(range(win_start, query))
+            max_r = min(int(cot_cfg.rtc_max_frames), len(candidates))
+            r_count = 1 if max_r == 1 else int(rng.integers(1, max_r + 1))
+            chosen = sorted(int(x) for x in rng.choice(candidates, r_count, replace=False))
+            recent_indices = tuple(chosen)
+            span = high - low
+            r_prog = []
+            for ridx in recent_indices:
+                rp = float(np.clip((query_row['progress'][ridx] - low) / span, 0.0, 1.0))
+                if is_train and float(cot_cfg.rtc_noise_std) > 0 and rng.random() < float(cot_cfg.rtc_noise_prob):
+                    rp = float(np.clip(rp + rng.normal(0.0, float(cot_cfg.rtc_noise_std)), 0.0, 1.0))
+                r_prog.append(rp)
+            recent_progress = tuple(r_prog)
+
+        thinking_mode = bool(rng.random() >= float(cot_cfg.fast_mode_prob))
+        drop_memory_pool = bool(is_train and rng.random() < float(cot_cfg.memory_dropout_prob))
+
+        ref_cot = self.store.get_cot_frames(row['id'])
+        query_cot = ref_cot if query_row['id'] == row['id'] else self.store.get_cot_frames(query_row['id'])
+
+        ref_descriptions = tuple(ref_cot[k][0] for k in keys)
+        q_obs, q_exp, mem_in, mem_op, mem_drop, add_reason, rem_reason = query_cot[query]
+        mem_in = list(mem_in)
+        mem_drop = list(mem_drop)
+        mem_op = int(mem_op)
+
+        max_memory = int(cot_cfg.max_memory)
+        if len(mem_in) > max_memory:
+            raise ValueError(f'Input memory length {len(mem_in)} exceeds max_memory={max_memory} for {query_row["id"]}')
+
+        # 10% full memory-pool dropout during training with consistent target adjustment.
+        if drop_memory_pool and mem_in:
+            mem_in = []
+            mem_drop = []
+            if mem_op == 2:  # replace -> add
+                mem_op = 1
+                rem_reason = ''
+            elif mem_op == 3:  # remove_only -> keep
+                mem_op = 0
+                add_reason = ''
+                rem_reason = ''
+
+        return dict(
+            task=task_text,
+            ref_descriptions=ref_descriptions,
+            query_description=q_obs,
+            task_explanation=q_exp,
+            memory_indices=tuple(mem_in),
+            memory_op=mem_op,
+            memory_drop_slots=tuple(mem_drop),
+            add_reason=add_reason,
+            rem_reason=rem_reason,
+            recent_indices=recent_indices,
+            recent_progress=recent_progress,
+            thinking_mode=thinking_mode,
+        )
 
     def _astra_batch(self, rng):
         from collections import Counter
         from .targets import ProgressSelection, collect_progress_batch, progress_soft_target, select_progress_keys
         stats = Counter()
+        cot_cfg = self.cfg.get('cot')
+        cot_enabled = bool(cot_cfg and cot_cfg.enabled and getattr(self.store, 'cot_cache_path', None))
 
         def draw():
             source = self.sources[int(rng.choice(len(self.sources), p=self.weights))]
@@ -144,7 +214,7 @@ class ICLBatchDataset(TorchDataset):
                 stats['invalid_icl'] += 1
                 return None
             low, high = row['progress'][keys[0]], row['progress'][keys[-1]]
-            # Same split and task; failure trajectories are valid query sources.
+            # Same split and task; failure/unknown trajectories are valid query sources.
             task_pool = self.store.task_rows[self.split][(source, row['group_id'])]
             for _ in range(self.cfg.current_max_rounds):
                 stats['query_rounds'] += 1
@@ -162,7 +232,10 @@ class ICLBatchDataset(TorchDataset):
                     selection = ProgressSelection(keys, query, progress_soft_target(anchors, target_progress),
                                                   anchors, target_progress)
                     stats['paired_candidates'] += 1
-                    return dict(trajectory=row, query_trajectory=query_row, selection=selection, dataset_key=source)
+                    sample = dict(trajectory=row, query_trajectory=query_row, selection=selection, dataset_key=source)
+                    if cot_enabled:
+                        sample['cot'] = self._build_cot_payload(row, query_row, keys, query, low, high, rng, cot_cfg)
+                    return sample
             stats['query_exhausted'] += 1
             return None
 

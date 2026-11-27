@@ -7,21 +7,37 @@ from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft
 from safetensors.torch import load_file, save_file
 from torch import nn
 
-HEADS = ('anchor_projection.', 'query_projection.', 'scorer.')
+HEADS = (
+    'anchor_projection.',
+    'query_projection.',
+    'scorer.',
+    'memory_query_projection.',
+    'memory_slot_projection.',
+    'memory_op_head.',
+    'memory_drop_scorer.',
+)
 PROJECTIONS = ('q_proj', 'k_proj', 'v_proj', 'o_proj')
+
+
+def _language_layers_prefix(backbone):
+    if hasattr(backbone, 'model') and hasattr(backbone.model, 'language_model'):
+        return 'model.language_model.layers'
+    return 'language_model.layers'
 
 
 def full_attention_targets(backbone):
     """Explicit paths prevent matching MLP, vision or linear-attention modules."""
     types = backbone.config.text_config.layer_types
-    if len(types) != len(backbone.language_model.layers):
+    prefix = _language_layers_prefix(backbone)
+    layers = backbone.get_submodule(prefix)
+    if len(types) != len(layers):
         raise ValueError('Layer configuration does not match backbone')
     targets = []
     for index, kind in enumerate(types):
         if kind != 'full_attention':
             continue
         for projection in PROJECTIONS:
-            name = f'language_model.layers.{index}.self_attn.{projection}'
+            name = f'{prefix}.{index}.self_attn.{projection}'
             if not isinstance(backbone.get_submodule(name), nn.Linear):
                 raise TypeError(f'Expected full-attention Linear projection: {name}')
             targets.append(name)
@@ -64,7 +80,7 @@ def audit_lora(model):
     return dict(rank=config.r, alpha=config.lora_alpha, dropout=config.lora_dropout,
                 full_attention_layers=len(config.target_modules) // 4,
                 adapted_projections=len(config.target_modules), adapter_parameters=adapters,
-                head_parameters=heads, trainable_parameters=adapters+heads,
+                head_parameters=heads, trainable_parameters=adapters + heads,
                 target_modules=sorted(config.target_modules))
 
 
@@ -94,7 +110,7 @@ def write_lora_export(model, full_state, directory, model_cfg):
                            f'adapters={len(adapter_state)}, heads={len(heads)}, '
                            f'state_keys={list(full_state)[:12]}')
     if set(heads) != expected_heads:
-        raise RuntimeError('Incomplete ICL head export')
+        raise RuntimeError(f'Incomplete ICL head export: missing={expected_heads - set(heads)}')
     save_file({k: v.detach().cpu().contiguous().clone() for k, v in adapter_state.items()},
               str(directory / 'adapter_model.safetensors'))
     save_file({k: v.detach().cpu().contiguous().clone() for k, v in heads.items()},

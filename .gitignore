@@ -12,6 +12,7 @@ logs/
 # Also ignore logs when it is a symlink to mounted storage.
 /logs
 wandb/
+swanlog/
 memory_log_rank*.txt
 
 # Local figures and generated reports

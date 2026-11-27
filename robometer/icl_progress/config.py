@@ -2,11 +2,16 @@ from pathlib import Path
 
 from omegaconf import OmegaConf
 
+SUPPORTED_MODELS = ('4b', '4b_lora', '27b', '27b_lora', '397b')
+LORA_MODELS = ('4b_lora', '27b_lora')
+
 
 def load_config(model, overrides=()):
     root = Path(__file__).parent / 'configs'
     recipes = [root / 'base.yaml']
-    if model == '27b_lora':
+    if model == '4b_lora':
+        recipes.append(root / '4b.yaml')
+    elif model == '27b_lora':
         recipes.append(root / '27b.yaml')
     recipes.append(root / f'{model}.yaml')
     cfg = OmegaConf.merge(*(OmegaConf.load(path) for path in recipes))
@@ -14,11 +19,11 @@ def load_config(model, overrides=()):
     cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
     cfg.model.name = model
     lora = cfg.model.get('lora')
-    if model == '27b_lora' and lora is None:
-        raise ValueError('27b_lora requires its LoRA configuration')
+    if model in LORA_MODELS and lora is None:
+        raise ValueError(f'{model} requires its LoRA configuration')
     if lora is not None:
-        if model != '27b_lora' or not cfg.model.freeze_vision or cfg.model.precision != 'bf16':
-            raise ValueError('LoRA is isolated to the 27b_lora BF16 recipe with frozen vision')
+        if model not in LORA_MODELS or not cfg.model.freeze_vision or cfg.model.precision != 'bf16':
+            raise ValueError('LoRA is isolated to 4b_lora/27b_lora BF16 recipes with frozen vision')
         if lora.r < 1 or lora.alpha <= 0 or not 0 <= lora.dropout < 1:
             raise ValueError('Require positive LoRA rank/alpha and dropout in [0,1)')
         if lora.bias != 'none' or list(lora.target_modules) != ['q_proj', 'k_proj', 'v_proj', 'o_proj']:
@@ -52,6 +57,20 @@ def load_config(model, overrides=()):
             raise ValueError('dataset_mix values must be explicit booleans')
         if cfg.data.exclude_datasets:
             raise ValueError('Use dataset_mix switches for Astra, not exclude_datasets')
+    cot = cfg.data.get('cot')
+    if cot is not None and cot.enabled:
+        if not 0 <= cot.fast_mode_prob <= 1 or not 0 <= cot.memory_dropout_prob <= 1:
+            raise ValueError('fast_mode_prob and memory_dropout_prob must be in [0,1]')
+        if cot.max_memory < 1 or cot.rtc_window < 1 or cot.rtc_max_frames < 1:
+            raise ValueError('max_memory, rtc_window and rtc_max_frames must be positive')
+        if not 0 <= cot.rtc_prior_prob <= 1 or not 0 <= cot.rtc_noise_prob <= 1 or cot.rtc_noise_std < 0:
+            raise ValueError('Invalid RTC prior/noise parameters')
+    loss_cfg = cfg.model.get('loss')
+    if loss_cfg is not None:
+        if any(loss_cfg[k] < 0 for k in ('progress_weight', 'lm_weight', 'memory_op_weight', 'memory_drop_weight')):
+            raise ValueError('Loss weights must be nonnegative')
+        if loss_cfg.memory_focal_gamma < 0 or loss_cfg.lm_chunk_size < 1:
+            raise ValueError('Invalid focal gamma or lm_chunk_size')
     if cfg.data.backend == 'temporal' and cfg.data.candidate_extra != 1:
         raise ValueError('Each batch must start with B+1 candidates')
     if cfg.model.precision not in ('bf16', 'pure_fp16'):

@@ -1,5 +1,6 @@
 model:
-  path: /mnt/base_model/Qwen3-VL-4B-Instruct
+  path: /mnt/base_model/Qwen3.5-4B
+  linear_attention: fla
 train:
   batch_size: 32
   max_steps: 15000
