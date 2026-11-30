@@ -160,8 +160,12 @@ class ICLBatchDataset(TorchDataset):
         ref_cot = self.store.get_cot_frames(row['id'])
         query_cot = ref_cot if query_row['id'] == row['id'] else self.store.get_cot_frames(query_row['id'])
 
-        ref_descriptions = tuple(ref_cot[k][0] for k in keys)
-        q_obs, q_exp, mem_in, mem_op, mem_drop, add_reason, rem_reason = query_cot[query]
+        ref_drop_prob = float(cot_cfg.get('ref_desc_drop_prob', 0.5))
+        ref_descriptions = tuple(
+            None if rng.random() < ref_drop_prob else ((ref_cot[k][0] or '').strip() or None)
+            for k in keys
+        )
+        q_obs, _q_exp, mem_in, mem_op, mem_drop, add_reason, rem_reason = query_cot[query]
         mem_in = list(mem_in)
         mem_drop = list(mem_drop)
         mem_op = int(mem_op)
@@ -186,7 +190,6 @@ class ICLBatchDataset(TorchDataset):
             task=task_text,
             ref_descriptions=ref_descriptions,
             query_description=q_obs,
-            task_explanation=q_exp,
             memory_indices=tuple(mem_in),
             memory_op=mem_op,
             memory_drop_slots=tuple(mem_drop),

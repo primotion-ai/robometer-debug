@@ -10,6 +10,7 @@ from torch import nn
 HEADS = (
     'anchor_projection.',
     'query_projection.',
+    'query_vis_projection.',
     'scorer.',
     'memory_query_projection.',
     'memory_slot_projection.',

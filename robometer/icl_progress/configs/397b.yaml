@@ -1,6 +1,7 @@
 model:
   path: /mnt/base_model/Qwen3.5-397B-A17B
   precision: pure_fp16
+  attention: sdpa
   linear_attention: fla
 train:
   batch_size: 4

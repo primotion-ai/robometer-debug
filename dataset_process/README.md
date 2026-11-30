@@ -216,7 +216,8 @@ HF_HUB_OFFLINE=1 .venv/bin/python -m dataset_process.convert_robofac --apply --d
 ```
 
 目标为 `/mnt/dataset/robometer-1m/RoboFAC`。默认只输出计划，目标已存在时拒绝覆盖。
-视频按 `rint(linspace(0,N-1,32))` 取帧，包含首尾，保留原始分辨率，存 RGB uint8 NPZ。
+视频按 `rint(linspace(0,N-1,32))` 取帧，包含首尾，存 RGB uint8 NPZ。
+1024×1024 的帧用 BOX 滤波缩至 512×512，其余尺寸沿用源视频尺寸。
 头信息与实际解码帧数不符、少于 32 帧或抽取失败均中止，不静默替换抽样结果。
 使用现有预处理同款 DINOv2-base / all-MiniLM-L12-v2 生成视频和文本 embeddings，
 `lang_vector` 同步保存 MiniLM 文本向量。源视频仍保留在原始下载目录。

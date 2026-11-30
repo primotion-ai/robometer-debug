@@ -2,14 +2,15 @@ model:
   name: null
   path: null
   precision: bf16
-  attention: sdpa
+  attention: flash_attention_4
   linear_attention: auto
   freeze_vision: true
   gradient_checkpointing: true
   head_dim: 256
+  query_vis_dropout: 0.5
   loss:
     progress_weight: 1.0
-    lm_weight: 0.5
+    lm_weight: 0.1
     memory_op_weight: 0.5
     memory_drop_weight: 0.5
     memory_focal_gamma: 2.0
@@ -46,6 +47,7 @@ data:
     cache_dir: logs/v2_cot_cache
     fast_mode_prob: 0.1
     memory_dropout_prob: 0.1
+    ref_desc_drop_prob: 0.5
     max_memory: 4
     rtc_prior_prob: 0.6
     rtc_window: 5

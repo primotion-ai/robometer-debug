@@ -61,10 +61,15 @@ def load_config(model, overrides=()):
     if cot is not None and cot.enabled:
         if not 0 <= cot.fast_mode_prob <= 1 or not 0 <= cot.memory_dropout_prob <= 1:
             raise ValueError('fast_mode_prob and memory_dropout_prob must be in [0,1]')
+        if not 0 <= cot.get('ref_desc_drop_prob', 0.5) <= 1:
+            raise ValueError('ref_desc_drop_prob must be in [0,1]')
         if cot.max_memory < 1 or cot.rtc_window < 1 or cot.rtc_max_frames < 1:
             raise ValueError('max_memory, rtc_window and rtc_max_frames must be positive')
         if not 0 <= cot.rtc_prior_prob <= 1 or not 0 <= cot.rtc_noise_prob <= 1 or cot.rtc_noise_std < 0:
             raise ValueError('Invalid RTC prior/noise parameters')
+    qvd = cfg.model.get('query_vis_dropout')
+    if qvd is not None and not 0 <= float(qvd) <= 1:
+        raise ValueError('query_vis_dropout must be in [0,1]')
     loss_cfg = cfg.model.get('loss')
     if loss_cfg is not None:
         if any(loss_cfg[k] < 0 for k in ('progress_weight', 'lm_weight', 'memory_op_weight', 'memory_drop_weight')):
@@ -73,6 +78,8 @@ def load_config(model, overrides=()):
             raise ValueError('Invalid focal gamma or lm_chunk_size')
     if cfg.data.backend == 'temporal' and cfg.data.candidate_extra != 1:
         raise ValueError('Each batch must start with B+1 candidates')
+    if cfg.model.attention not in ('sdpa', 'flash_attention_2', 'flash_attention_4', 'eager'):
+        raise ValueError('attention must be sdpa, flash_attention_2, flash_attention_4 or eager')
     if cfg.model.precision not in ('bf16', 'pure_fp16'):
         raise ValueError('precision must be bf16 or pure_fp16')
     if cfg.model.precision == 'pure_fp16' and model != '397b':

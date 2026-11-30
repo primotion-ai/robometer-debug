@@ -109,11 +109,12 @@ b200 = [
     "transformers==5.5.0",
     "trl==0.20.0",
 ]
-# CUDA linear-attention kernels shared by the dense and MoE backbones.
+# CUDA linear-attention and Blackwell FlashAttention-4 kernels shared by the dense and MoE backbones.
 b200-kernels = [
     "transformers==5.5.0",
     "fla-core[cuda]==0.5.2",
     "causal-conv1d==1.7.0",
+    "flash-attn-4",
 ]
 # VLAC baseline installation (conflicts with robometer versions - use separate environment)
 vlac = [

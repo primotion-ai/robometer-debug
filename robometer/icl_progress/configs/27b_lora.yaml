@@ -8,7 +8,10 @@ model:
     target_modules: [q_proj, k_proj, v_proj, o_proj]
 
 train:
+  # 4xB200: bs=16, grad_accum=2 => global batch 128.
+  gradient_accumulation_steps: 2
   max_steps: 2500
   learning_rate: 0.00001
   warmup_ratio: 0.1
   save_steps: 500
+  eval_batches: 8

@@ -28,9 +28,15 @@ def load_icl_lora(checkpoint, *, device_map='single', base_model=None, max_gpu_w
     if base_model:
         cfg.model.path = str(base_model)
     cfg.model.gradient_checkpointing = False
+    if cfg.model.attention == 'flash_attention_4':
+        from transformers.utils import is_flash_attn_4_available
+
+        if not is_flash_attn_4_available():
+            cfg.model.attention = 'sdpa'
     # Exact training backbone construction, key mapping, FP32 parameters and FLA.
     print(f'Loading frozen base {cfg.model.path} plus {export}', flush=True)
-    model, _ = load_model(cfg.model)
+    # Legacy ICL exports predate the CausalLM backbone and CoT/memory heads.
+    model, _ = load_model(cfg.model, enable_cot_heads=False)
     load_adapter_head(model, export)
     # Check every exported adapter/head tensor, not only PEFT's partial-load return.
     actual_adapter = get_peft_model_state_dict(model.backbone, save_embedding_layers=False)

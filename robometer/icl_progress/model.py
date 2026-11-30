@@ -63,12 +63,14 @@ def chunked_lm_loss(lm_head, hidden_states, lm_labels, chunk_size=1024):
 
 
 class ICLProgressModel(nn.Module):
-    def __init__(self, backbone, head_dim=256, enable_cot_heads=False, loss_cfg=None):
+    def __init__(self, backbone, head_dim=256, enable_cot_heads=False, loss_cfg=None, query_vis_dropout=None):
         super().__init__()
         self.backbone = backbone
         self.enable_cot_heads = bool(enable_cot_heads)
+        self.enable_query_vis = bool(enable_cot_heads and query_vis_dropout is not None)
+        self.query_vis_dropout = float(query_vis_dropout) if self.enable_query_vis else 0.0
         self.progress_weight = float(getattr(loss_cfg, 'progress_weight', 1.0)) if loss_cfg is not None else 1.0
-        self.lm_weight = float(getattr(loss_cfg, 'lm_weight', 0.5)) if loss_cfg is not None else 0.5
+        self.lm_weight = float(getattr(loss_cfg, 'lm_weight', 0.1)) if loss_cfg is not None else 0.1
         self.memory_op_weight = float(getattr(loss_cfg, 'memory_op_weight', 0.5)) if loss_cfg is not None else 0.5
         self.memory_drop_weight = float(getattr(loss_cfg, 'memory_drop_weight', 0.5)) if loss_cfg is not None else 0.5
         self.memory_focal_gamma = float(getattr(loss_cfg, 'memory_focal_gamma', 2.0)) if loss_cfg is not None else 2.0
@@ -77,6 +79,8 @@ class ICLProgressModel(nn.Module):
         hidden = backbone.config.text_config.hidden_size
         self.anchor_projection = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, head_dim), nn.GELU())
         self.query_projection = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, head_dim), nn.GELU())
+        if self.enable_query_vis:
+            self.query_vis_projection = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, head_dim), nn.GELU())
         # The same score function is applied to every real anchor, for any K.
         self.scorer = nn.Sequential(nn.Linear(head_dim * 3 + 1, head_dim), nn.GELU(), nn.Linear(head_dim, 1))
 
@@ -89,7 +93,7 @@ class ICLProgressModel(nn.Module):
             )
 
         dtype = next(backbone.parameters()).dtype
-        for name in ('anchor_projection', 'query_projection', 'scorer',
+        for name in ('anchor_projection', 'query_projection', 'query_vis_projection', 'scorer',
                      'memory_query_projection', 'memory_slot_projection',
                      'memory_op_head', 'memory_drop_scorer'):
             module = getattr(self, name, None)
@@ -109,6 +113,7 @@ class ICLProgressModel(nn.Module):
         anchor_mask,
         labels=None,
         anchor_progress=None,
+        query_vis_positions=None,
         lm_labels=None,
         memory_positions=None,
         memory_mask=None,
@@ -128,7 +133,23 @@ class ICLProgressModel(nn.Module):
         anchors = hidden[batch_index[:, None], anchor_positions]
         query = hidden[batch_index, query_positions]
         a = self.anchor_projection(anchors)
-        q = self.query_projection(query)[:, None, :].expand_as(a)
+        q_vec = self.query_projection(query)
+        if self.enable_query_vis:
+            if query_vis_positions is None:
+                raise ValueError('query_vis_positions is required when query_vis_projection is enabled')
+            q_vis = self.query_vis_projection(hidden[batch_index, query_vis_positions])
+            keep_prob = 1.0 - self.query_vis_dropout
+            if self.training:
+                if keep_prob <= 0.0:
+                    mask = q_vis.new_zeros((q_vis.shape[0], 1))
+                elif keep_prob >= 1.0:
+                    mask = q_vis.new_ones((q_vis.shape[0], 1))
+                else:
+                    mask = (torch.rand(q_vis.shape[0], 1, device=q_vis.device) < keep_prob).to(q_vis.dtype)
+                q_vec = q_vec + q_vis * mask
+            else:
+                q_vec = q_vec + q_vis * keep_prob
+        q = q_vec[:, None, :].expand_as(a)
         if anchor_progress is None:
             positions = torch.arange(a.shape[1], device=a.device)[None, :].expand(a.shape[:2])
             scale = positions / (anchor_mask.sum(-1, keepdim=True) - 1).clamp_min(1)
@@ -237,7 +258,12 @@ def _load_qwen3_5_causal_lm(cfg, dtype):
 
 
 def load_model(cfg, enable_cot_heads=True):
+    import warnings
     from transformers import AutoProcessor
+
+    if cfg.attention == 'flash_attention_4':
+        warnings.filterwarnings('ignore', message=r'.*is deprecated.*', module=r'^(cutlass|flash_attn\.cute|quack)\b')
+        warnings.filterwarnings('ignore', message=r'Argument aux_data .* cannot be converted to a JitArgument.*')
 
     dtype = torch.float16 if cfg.precision == 'pure_fp16' else torch.float32
     if enable_cot_heads:
@@ -266,7 +292,13 @@ def load_model(cfg, enable_cot_heads=True):
         backbone = attach_lora(backbone, cfg.lora)
     if cfg.gradient_checkpointing and cfg.precision != 'pure_fp16':
         backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
-    model = ICLProgressModel(backbone, cfg.head_dim, enable_cot_heads=enable_cot_heads, loss_cfg=cfg.get('loss'))
+    model = ICLProgressModel(
+        backbone,
+        cfg.head_dim,
+        enable_cot_heads=enable_cot_heads,
+        loss_cfg=cfg.get('loss'),
+        query_vis_dropout=cfg.get('query_vis_dropout', None),
+    )
     if cfg.get('lora') is not None:
         from .lora import audit_lora
 

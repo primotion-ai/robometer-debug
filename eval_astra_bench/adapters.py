@@ -66,7 +66,13 @@ def load_icl(checkpoint, *, device_map='single', base_model=None):
         raise RuntimeError('ICL inference requires CUDA')
     dtype = torch.float16 if cfg.model.precision == 'pure_fp16' else torch.float32
     config = AutoConfig.from_pretrained(base_model or cfg.model.path, local_files_only=True)
-    config._attn_implementation = cfg.model.attention
+    attn_impl = cfg.model.attention
+    if attn_impl == 'flash_attention_4':
+        from transformers.utils import is_flash_attn_4_available
+
+        if not is_flash_attn_4_available():
+            attn_impl = 'sdpa'
+    config._attn_implementation = attn_impl
     config.use_cache = config.text_config.use_cache = False
     if config.model_type == 'qwen3_5_moe':
         config._experts_implementation = 'eager'

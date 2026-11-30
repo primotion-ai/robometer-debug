@@ -22,7 +22,7 @@ def main():
         parser.error('Overrides must be dotted key=value')
     disable_network_proxies(os.environ)
     env = os.environ.copy()
-    if args.mode == 'single' and args.model == '27b_lora':
+    if args.mode == 'single' and args.model in ('4b_lora', '27b_lora'):
         env.setdefault('GPUS_PER_NODE', '4')
     if args.mode == 'multi' and args.model == '27b':
         # Default to four nodes; explicit platform topology remains authoritative.

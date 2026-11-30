@@ -19,6 +19,7 @@ import av
 from datasets import Dataset, Features, Value, load_from_disk
 import numpy as np
 import torch
+from PIL import Image
 
 from dataset_process.merge_libero import make_indices
 
@@ -27,6 +28,7 @@ MODELS = {
     'video': ('facebook/dinov2-base', 'f9e44c814b77203eaa57a6bdbbd535f21ede1415'),
     'text': ('sentence-transformers/all-MiniLM-L12-v2', 'a50ef00143b4d5391434df20ae11632588ac25be'),
 }
+SPATIAL_RESIZE = {'from': [1024, 1024], 'to': [512, 512], 'filter': 'BOX'}
 REAL_FAMILIES = {
     'so100_insert_cylinder_error': 'InsertCylinder',
     'so100_pick_cube_in_box_error': 'PickCubeInBox',
@@ -154,6 +156,13 @@ def select(records, seed):
     return selected, tasks
 
 
+def resize_frames(frames):
+    if list(frames.shape[1:3]) != SPATIAL_RESIZE['from']:
+        return frames
+    size = tuple(SPATIAL_RESIZE['to'])
+    return np.stack([np.asarray(Image.fromarray(frame).resize(size, Image.Resampling.BOX)) for frame in frames])
+
+
 def extract(source_root, stage, record):
     path = source_root / record['source_video']
     with av.open(str(path)) as container:
@@ -172,7 +181,7 @@ def extract(source_root, stage, record):
                 times.append(frame.time)
         if decoded != total or len(frames) != 32:
             raise ValueError(f'Video header/decode mismatch: {path}: {total}/{decoded}/{len(frames)}')
-        frames = np.stack(frames)
+        frames = resize_frames(np.stack(frames))
     out = stage / 'frames' / f"trajectory_{record['id']}.npz"
     np.savez_compressed(out, frames=frames, shape=frames.shape, num_frames=32)
     return dict(record, source_video_sha256=sha(path), source_num_frames=total,
@@ -280,7 +289,7 @@ def convert(args):
     for sub in ('frames', 'embeddings'):
         (stage / sub).mkdir()
     config = dict(seed=args.seed, frame_count=32, frame_sampling='rint(linspace(0,N-1,32)); inclusive endpoints',
-                  spatial_resize=None, color='RGB', realworld_camera='above',
+                  spatial_resize=SPATIAL_RESIZE, color='RGB', realworld_camera='above',
                   realworld_quota=dict(success=5, failure=15), simulation_quota=dict(success=2, failure=3),
                   simulation_eligibility='success > 2 and failure > 4', excluded_family='ToolsTask',
                   grouping='domain + canonical family + exact official QA instruction',
@@ -318,7 +327,8 @@ def convert(args):
             '340 trajectories: real-world 6 tasks x (5 successful + 15 failure), '
             'simulation 44 tasks x (2 successful + 3 failure). Real-world uses above only.\n\n'
             'Official QA supplies binary outcome and original task instruction. Every source video '
-            'is decoded into 32 uniformly spaced RGB frames including both endpoints, without resizing. '
+            'is decoded into 32 uniformly spaced RGB frames including both endpoints. '
+            '1024×1024 frames are resized to 512×512 with the BOX filter. '
             'Source MP4 files are retained in the original RoboFAC dataset.\n\n'
             'Use task_id / task_id_indices.json to distinguish real-world and simulation tasks with '
             'identical instructions. The standard index_mappings.json retains the existing Robometer '

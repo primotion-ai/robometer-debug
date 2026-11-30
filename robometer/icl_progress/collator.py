@@ -86,8 +86,9 @@ def build_cot_user_conversation(
     query_image,
     max_pixels=None,
     reference_progress=None,
+    reference_descriptions=None,
 ):
-    """Build the V2 user message with Reference Keyframes, Memory Pool, Recent Frames, and Query."""
+    """Build the V2 user message with Reference Keyframes (+ optional per-frame descriptions), Memory Pool, Recent Frames, and Query."""
     extras = {} if max_pixels is None else {'max_pixels': int(max_pixels)}
     k = len(reference_images)
     progress = np.linspace(0, 1, k) if reference_progress is None else np.asarray(reference_progress)
@@ -96,17 +97,21 @@ def build_cot_user_conversation(
         raise ValueError('Reference progress must be nondecreasing and span [0,1]')
     if len(recent_images) != len(recent_progress):
         raise ValueError('recent_images and recent_progress length mismatch')
+    if reference_descriptions is not None and len(reference_descriptions) != k:
+        raise ValueError('reference_descriptions and reference_images length mismatch')
 
     content = [{'type': 'text', 'text': (
         f'Task: {task}\nThe following ordered reference keyframes define relative progress for this query. '
         'The first reference means 0% and the last means 100% of this reference segment, '
         'not necessarily completion of the entire task.\nBEGIN REFERENCE KEYFRAMES\n')}]
     for i, img in enumerate(reference_images):
+        desc = (reference_descriptions[i] or '').strip() if reference_descriptions is not None else ''
         content.extend([
             {'type': 'text', 'text': f'Reference {i + 1} of {k}, progress {100 * progress[i]:.4f}%:\n'},
             {'type': 'image', 'image': img, **extras},
+            {'type': 'text', 'text': f'\n{desc} \n' if desc else '\n'},
         ])
-    content.append({'type': 'text', 'text': '\nEND REFERENCE KEYFRAMES\n'})
+    content.append({'type': 'text', 'text': 'END REFERENCE KEYFRAMES\n'})
 
     if memory_images:
         content.append({'type': 'text', 'text': (
@@ -136,28 +141,24 @@ def build_cot_user_conversation(
         {'type': 'text', 'text': 'CURRENT QUERY IMAGE (not a reference):\n'},
         {'type': 'image', 'image': query_image, **extras},
         {'type': 'text', 'text': (
-            '\nAnalyze the reference keyframes, the current query frame, and whether the memory pool '
-            'should be updated, then provide the progress estimate, memory update decision, and explanation.')},
+            '\nAnalyze the current query frame and whether the memory pool '
+            'should be updated, then provide the progress estimate and memory update decision.')},
     ])
     return [{'role': 'user', 'content': content}]
 
 
-def build_cot_assistant_text(cot, reference_progress):
+def build_cot_assistant_text(cot, reference_progress=None):
     """Build assistant continuation text after Qwen3.5's chat-template prompt prefix."""
     op_text = format_memory_op(cot['memory_op'], cot['memory_drop_slots'])
-    explanation = (cot.get('task_explanation') or '').strip()
-    structured = f'Progress Estimate:\nMemory Update: {op_text}\nExplanation: {explanation}'
+    structured = f'Progress Estimate:\nMemory Update: {op_text}'
     if not cot.get('thinking_mode', True):
         return f'{structured}<|im_end|>'
 
-    ref_lines = ['[Reference Keyframes]']
-    for i, (prog, desc) in enumerate(zip(reference_progress, cot['ref_descriptions'])):
-        ref_lines.append(f'Reference {i + 1} ({100 * prog:.4f}%): {desc}')
     query_desc = (cot.get('query_description') or '').strip()
     mem_reason = format_memory_reason(
         cot['memory_op'], cot['memory_drop_slots'], cot.get('add_reason', ''), cot.get('rem_reason', '')
     )
-    thought = '\n'.join(ref_lines) + f'\n\n[Current Frame]\n{query_desc}\n\n[Memory Analysis]\n{mem_reason}'
+    thought = f'[Current Frame]\n{query_desc}\n\n[Memory Analysis]\n{mem_reason}'
     return f'{thought}\n</think>\n\n{structured}<|im_end|>'
 
 
@@ -170,6 +171,48 @@ def _find_subsequence(seq, pattern, start=0):
     return -1
 
 
+def resolve_reference_anchor_positions(
+    ids_list,
+    vis_starts,
+    vis_ends,
+    k,
+    reference_progress,
+    reference_descriptions,
+    tokenizer,
+    end_ref_pattern,
+):
+    """Locate per-keyframe anchor token indices: last token of description if present, else <|vision_end|>."""
+    if not reference_descriptions or not any((d or '').strip() for d in reference_descriptions):
+        return [int(vis_ends[idx]) for idx in range(k)]
+
+    positions = []
+    for idx in range(k):
+        desc = (reference_descriptions[idx] or '').strip()
+        vis_end = int(vis_ends[idx])
+        if not desc:
+            positions.append(vis_end)
+            continue
+        if idx + 1 < k:
+            next_hdr = f'Reference {idx + 2} of {k}, progress {100 * float(reference_progress[idx + 1]):.4f}%:\n'
+            hdr_ids = tokenizer.encode(next_hdr, add_special_tokens=False)
+            next_vs = int(vis_starts[idx + 1])
+            boundary = next_vs - len(hdr_ids)
+            if boundary <= vis_end or ids_list[boundary:next_vs] != hdr_ids:
+                raise ValueError(f'Reference {idx + 2} header alignment mismatch after keyframe {idx + 1} description')
+        else:
+            boundary = _find_subsequence(ids_list, end_ref_pattern, start=vis_end + 1)
+            if boundary <= vis_end:
+                raise ValueError('Missing END REFERENCE KEYFRAMES after final keyframe description')
+
+        pos = boundary - 1
+        while pos > vis_end and tokenizer.decode([ids_list[pos]], skip_special_tokens=False).strip() == '':
+            pos -= 1
+        if pos <= vis_end:
+            raise ValueError(f'Empty tokenized description span for keyframe {idx + 1}')
+        positions.append(pos)
+    return positions
+
+
 class ICLCollator:
     def __init__(self, processor, root, max_keyframes=11, max_pixels=None, max_memory=4, cot_enabled=True):
         self.processor, self.root = processor, Path(root)
@@ -177,10 +220,12 @@ class ICLCollator:
         self.max_memory = int(max_memory)
         self.cot_enabled = bool(cot_enabled)
         tok = processor.tokenizer
+        self.start_token = tok.convert_tokens_to_ids('<|vision_start|>')
         self.end_token = tok.convert_tokens_to_ids('<|vision_end|>')
         self.im_start_token = tok.convert_tokens_to_ids('<|im_start|>')
         self.think_token = tok.convert_tokens_to_ids('<think>')
         self.end_think_token = tok.convert_tokens_to_ids('</think>')
+        self.end_ref_pattern = tok.encode('END REFERENCE KEYFRAMES\n', add_special_tokens=False)
         self.prog_pattern = tok.encode('Progress Estimate:', add_special_tokens=False)
         self.mem_pattern = tok.encode('Memory Update:', add_special_tokens=False)
         self.colon_token = self.prog_pattern[-1]
@@ -303,9 +348,11 @@ class ICLCollator:
                 query_img = q_imgs[-1]
 
             anchor_prog = getattr(selected, 'anchor_progress', tuple(np.linspace(0, 1, len(refs))))
+            ref_descs = cot.get('ref_descriptions')
             user_conv = build_cot_user_conversation(
                 cot['task'], refs, mems, recs, cot['recent_progress'], query_img,
                 max_pixels=self.max_pixels, reference_progress=anchor_prog,
+                reference_descriptions=ref_descs,
             )
             thinking = bool(cot.get('thinking_mode', True))
             prompt_text = self.processor.apply_chat_template(
@@ -336,10 +383,12 @@ class ICLCollator:
         memory_drop_valid = torch.zeros(batch, dtype=torch.bool)
 
         prog_query_positions = torch.zeros(batch, dtype=torch.long)
+        query_vis_positions = torch.zeros(batch, dtype=torch.long)
         mem_query_positions = torch.zeros(batch, dtype=torch.long)
         lm_labels = inputs['input_ids'].clone()
         thinking_mask = torch.zeros(batch, dtype=torch.bool)
 
+        tok = self.processor.tokenizer
         for i, (selected, cot) in enumerate(zip(selections, cots)):
             ids_tensor = inputs['input_ids'][i]
             attn_tensor = inputs['attention_mask'][i]
@@ -349,17 +398,31 @@ class ICLCollator:
             k = len(selected.keyframes)
             m = len(cot['memory_indices'])
             r = len(cot['recent_indices'])
+            starts = torch.nonzero(ids_tensor[:valid_len] == self.start_token, as_tuple=False).flatten()
             ends = torch.nonzero(ids_tensor[:valid_len] == self.end_token, as_tuple=False).flatten()
             expected_images = k + m + r + 1
-            if len(ends) != expected_images:
-                raise ValueError(f'Expected {expected_images} images (K={k}, M={m}, R={r}, Q=1); found {len(ends)}')
+            if len(ends) != expected_images or len(starts) != expected_images:
+                raise ValueError(
+                    f'Expected {expected_images} images (K={k}, M={m}, R={r}, Q=1); '
+                    f'found starts={len(starts)}, ends={len(ends)}'
+                )
 
-            anchor_positions[i, :k] = ends[:k]
+            anchor_prog_i = getattr(selected, 'anchor_progress', tuple(np.linspace(0, 1, k)))
+            ref_anchor_pos = resolve_reference_anchor_positions(
+                ids_list,
+                starts,
+                ends,
+                k,
+                anchor_prog_i,
+                cot.get('ref_descriptions'),
+                tok,
+                self.end_ref_pattern,
+            )
+            anchor_positions[i, :k] = torch.tensor(ref_anchor_pos, dtype=torch.long)
             anchor_mask[i, :k] = True
             labels[i, :k] = torch.tensor(selected.target, dtype=torch.float32)
-            anchor_progress[i, :k] = torch.tensor(
-                getattr(selected, 'anchor_progress', tuple(np.linspace(0, 1, k))), dtype=torch.float32
-            )
+            anchor_progress[i, :k] = torch.tensor(anchor_prog_i, dtype=torch.float32)
+            query_vis_positions[i] = ends[-1]
 
             if m > 0:
                 memory_positions[i, :m] = ends[k:k + m]
@@ -419,6 +482,7 @@ class ICLCollator:
         inputs.update(
             anchor_positions=anchor_positions,
             query_positions=prog_query_positions,
+            query_vis_positions=query_vis_positions,
             anchor_mask=anchor_mask,
             labels=labels,
             anchor_progress=anchor_progress,

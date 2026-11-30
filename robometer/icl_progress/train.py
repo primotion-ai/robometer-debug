@@ -1,6 +1,7 @@
 """Standalone Accelerate training: multi-task CoT + progress + memory pool with SwanLab."""
 import argparse
 import json
+import math
 import os
 import shutil
 import time
@@ -248,21 +249,39 @@ def main():
     model, processor = load_model(cfg.model, enable_cot_heads=cot_enabled)
     if hasattr(model, 'lora_audit'):
         log_event(accelerator, output, {'phase': 'lora_audit', **model.lora_audit}, swan_run=swan_run)
-    if pure:
-        # FSDP preparation shards model parameters before optimizer construction.
-        model = accelerator.prepare(model)
-        params = [p for p in model.parameters() if p.requires_grad]
-        optimizer = torch.optim.AdamW(params, lr=cfg.train.learning_rate, weight_decay=cfg.train.weight_decay,
-                                      eps=1e-4, foreach=False, fused=False)
-        scheduler = get_cosine_schedule_with_warmup(optimizer, int(cfg.train.max_steps * cfg.train.warmup_ratio),
-                                                    cfg.train.max_steps)
-        optimizer, scheduler = accelerator.prepare(optimizer, scheduler)
-    else:
-        params = [p for p in model.parameters() if p.requires_grad]
-        optimizer = torch.optim.AdamW(params, lr=cfg.train.learning_rate, weight_decay=cfg.train.weight_decay)
-        scheduler = get_cosine_schedule_with_warmup(optimizer, int(cfg.train.max_steps * cfg.train.warmup_ratio),
-                                                    cfg.train.max_steps)
-        model, optimizer, scheduler = accelerator.prepare(model, optimizer, scheduler)
+        if accelerator.state.fsdp_plugin is not None:
+            from peft.utils.other import fsdp_auto_wrap_policy
+            # Separate trainable adapter/head leaves from frozen backbone weights.
+            accelerator.state.fsdp_plugin.auto_wrap_policy = fsdp_auto_wrap_policy(model)
+    log_event(accelerator, output, {
+        'phase': 'model_loaded',
+        'parameters': sum(p.numel() for p in model.parameters()),
+        'trainable_parameters': sum(p.numel() for p in model.parameters() if p.requires_grad),
+        'precision': cfg.model.precision,
+        'freeze_vision': cfg.model.freeze_vision,
+    }, swan_run=swan_run)
+    # Meta materialization on nonzero FSDP ranks replaces Parameter objects.
+    # Build AdamW only AFTER wrapping so every rank optimizes live parameters.
+    model = accelerator.prepare_model(model)
+    epsilon = 1e-4 if pure else 1e-8
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=cfg.train.learning_rate,
+        weight_decay=cfg.train.weight_decay,
+        eps=epsilon,
+        foreach=False if pure else None,
+        fused=False,
+    )
+    scheduler = get_cosine_schedule_with_warmup(
+        optimizer,
+        math.ceil(cfg.train.max_steps * cfg.train.warmup_ratio),
+        cfg.train.max_steps,
+    )
+    optimizer, scheduler = accelerator.prepare(optimizer, scheduler)
+    live = {id(p) for p in model.parameters() if p.requires_grad}
+    bound = {id(p) for group in optimizer.param_groups for p in group['params']}
+    if live != bound or any(p.is_meta for group in optimizer.param_groups for p in group['params']):
+        raise RuntimeError('Optimizer parameters must exactly match live, materialized trainable parameters')
 
     cursor = Cursor()
     accelerator.register_for_checkpointing(cursor)

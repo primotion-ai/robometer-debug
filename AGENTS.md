@@ -22,7 +22,9 @@
 
 ## 当前 OOD 测试
 
-冻结基准为 `/mnt_slow/liuzihao/project/progress_model_baseline/benchmarks/ood_1101_20261108_v1/`。共 90 个任务、1101 条轨迹、31,088 帧，包括网页已标注的原 OOD 502 条（已排除叠毛巾）、成功轨迹截半得到的 259 条 `-half` 和 RoboFAC 的 340 条。复现本表时使用这份冻结数据。
+下表使用冻结基准 `/mnt_slow/liuzihao/project/progress_model_baseline/benchmarks/ood_1101_20261108_v1/`。共 90 个任务、1101 条轨迹、31,088 帧，包括网页已标注的原 OOD 502 条（已排除叠毛巾）、成功轨迹截半得到的 259 条 `-half` 和 RoboFAC 的 340 条。
+
+RoboFAC 的 20 条 1024×1024 轨迹已在原目录缩至 512×512。既有评测分数沿用缩图前的结果。
 
 1. **先预测。** 读取 `inputs.jsonl` 每条记录中的 `icl_reference`，使用其中的参考轨迹、帧下标和显式进度，沿用训练 prompt，对该轨迹的每一帧预测，包括作为参考的轨迹。每个模型生成一份 `predictions.jsonl`，按 `trajectory_id` 对齐 `frame_indices` 和 `progress` 数组。
 2. **再评分。** 真值在 `targets.jsonl`，固定帧对在 `pairs.jsonl`。同轨迹 35,232 对，跨轨迹 23,040 对，跨轨迹只在同参考组、同进度尺度内比较。预测和真值都把绝对进度差 ≤ 0.1 判为约等，其余判为大于或小于。三类关系一致记 1 分，各自按帧对总数归一化。

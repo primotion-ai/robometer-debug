@@ -218,6 +218,30 @@ def load_trajectory_images(row: dict[str, Any], data_root: Path | None = None) -
     return ref_images, ref_prog, frames
 
 
+def resolve_inference_attention(configured: str, override: str = 'auto') -> str:
+    """Resolve attention backend for CoT inference.
+
+    FA4 (`flash_attn.cute`) targets training/prefill tiles and exhibits numerical
+    drift under left-padded `DynamicCache` Q=1 decoding, so `auto` maps
+    `flash_attention_4` checkpoints back to `sdpa` for generation while preserving
+    explicit overrides.
+    """
+    valid = ('auto', 'sdpa', 'flash_attention_2', 'flash_attention_4', 'eager')
+    if override not in valid:
+        raise ValueError(f'Unsupported attention override: {override} (expected one of {valid})')
+    target = str(configured) if override == 'auto' else override
+    if override == 'auto' and target == 'flash_attention_4':
+        return 'sdpa'
+    if target == 'flash_attention_4':
+        from transformers.utils import is_flash_attn_4_available
+
+        if not is_flash_attn_4_available():
+            if override == 'auto':
+                return 'sdpa'
+            raise RuntimeError('flash_attention_4 requested, but flash-attn-4 is not installed')
+    return target
+
+
 def load_cot_model(
     checkpoint: Path,
     *,
@@ -226,6 +250,7 @@ def load_cot_model(
     merge_lora: bool = True,
     device_map: str = 'single',
     max_gpu_weight_gib: float = 32.0,
+    attention: str = 'auto',
 ):
     """Load a CoT ICLProgressModel checkpoint (LoRA export or full weights)."""
     import torch
@@ -260,8 +285,13 @@ def load_cot_model(
     if base_model is not None:
         cfg.model.path = str(Path(base_model).resolve())
     cfg.model.gradient_checkpointing = False
+    cfg.model.attention = resolve_inference_attention(cfg.model.attention, attention)
 
-    print(f'[cot_infer] Loading base {cfg.model.path} from checkpoint {checkpoint} (lora={is_lora})', flush=True)
+    print(
+        f'[cot_infer] Loading base {cfg.model.path} from checkpoint {checkpoint} '
+        f'(lora={is_lora}, attention={cfg.model.attention})',
+        flush=True,
+    )
     model, _ = load_model(cfg.model, enable_cot_heads=True)
 
     counts: dict[str, int] = {}
@@ -338,6 +368,7 @@ def load_cot_model(
             head_roots = (
                 'anchor_projection',
                 'query_projection',
+                'query_vis_projection',
                 'scorer',
                 'memory_query_projection',
                 'memory_slot_projection',
@@ -367,6 +398,7 @@ def load_cot_model(
         base_model=str(Path(cfg.model.path).resolve()),
         parameter_dtype=str(target_dtype),
         compute_autocast='bfloat16',
+        attention=str(cfg.model.attention),
         training_state=state,
         export_tensors_verified=counts,
         device_map=placement,
@@ -436,11 +468,13 @@ class CoTProgressPredictor:
         self.max_explanation_tokens = int(max_explanation_tokens)
 
         tok = processor.tokenizer
+        self.start_token = tok.convert_tokens_to_ids('<|vision_start|>')
         self.end_token = tok.convert_tokens_to_ids('<|vision_end|>')
         self.im_start_token = tok.convert_tokens_to_ids('<|im_start|>')
         self.end_think_token = tok.convert_tokens_to_ids('</think>')
         self.im_end_token = tok.convert_tokens_to_ids('<|im_end|>')
         self.pad_token_id = tok.pad_token_id if tok.pad_token_id is not None else self.im_end_token
+        self.end_ref_pattern = tok.encode('END REFERENCE KEYFRAMES\n', add_special_tokens=False)
         self.prog_pattern = tok.encode('Progress Estimate:', add_special_tokens=False)
         self.mem_pattern = tok.encode('Memory Update:', add_special_tokens=False)
         self.colon_token = self.prog_pattern[-1]
@@ -576,6 +610,7 @@ class CoTProgressPredictor:
             _find_subsequence,
             build_cot_user_conversation,
             format_memory_op,
+            resolve_reference_anchor_positions,
         )
 
         batch_size = len(active_states)
@@ -593,6 +628,7 @@ class CoTProgressPredictor:
             rec_images = [img for _, img, _ in st.recent_history]
             rec_progress = [prog for _, _, prog in st.recent_history]
             query_img = st.frames[st.t]
+            ref_descs = (st.row.get('icl_reference') or {}).get('descriptions')
 
             conv = build_cot_user_conversation(
                 st.row['instruction'],
@@ -603,6 +639,7 @@ class CoTProgressPredictor:
                 query_img,
                 max_pixels=self.max_pixels,
                 reference_progress=st.ref_progress,
+                reference_descriptions=ref_descs,
             )
             prompt_text = self.processor.apply_chat_template(
                 conv,
@@ -635,6 +672,7 @@ class CoTProgressPredictor:
                     mem_indices=mem_indices,
                     rec_indices=rec_indices,
                     rec_progress=rec_progress,
+                    ref_descriptions=ref_descs,
                 )
             )
 
@@ -707,24 +745,38 @@ class CoTProgressPredictor:
         memory_positions = torch.zeros(batch_size, max_m, dtype=torch.long)
         memory_mask = torch.zeros(batch_size, max_m, dtype=torch.bool)
         prog_query_positions = torch.zeros(batch_size, dtype=torch.long)
+        query_vis_positions = torch.zeros(batch_size, dtype=torch.long)
         mem_query_positions = torch.zeros(batch_size, dtype=torch.long)
 
+        tok = self.processor.tokenizer
         for i, (st, info_i) in enumerate(zip(active_states, meta)):
             ids_tensor = fwd_inputs['input_ids'][i]
             valid_len = int(fwd_inputs['attention_mask'][i].sum().item())
             ids_list = ids_tensor[:valid_len].tolist()
             k, m, r = info_i['k'], info_i['m'], info_i['r']
 
+            starts = torch.nonzero(ids_tensor[:valid_len] == self.start_token, as_tuple=False).flatten()
             ends = torch.nonzero(ids_tensor[:valid_len] == self.end_token, as_tuple=False).flatten()
             expected_images = k + m + r + 1
-            if len(ends) != expected_images:
+            if len(ends) != expected_images or len(starts) != expected_images:
                 raise ValueError(
                     f'Expected {expected_images} images (K={k}, M={m}, R={r}, Q=1) for {st.trajectory_id} t={st.t}; '
-                    f'found {len(ends)}'
+                    f'found starts={len(starts)}, ends={len(ends)}'
                 )
-            anchor_positions[i, :k] = ends[:k]
+            ref_anchor_pos = resolve_reference_anchor_positions(
+                ids_list,
+                starts,
+                ends,
+                k,
+                st.ref_progress,
+                info_i.get('ref_descriptions'),
+                tok,
+                self.end_ref_pattern,
+            )
+            anchor_positions[i, :k] = torch.tensor(ref_anchor_pos, dtype=torch.long)
             anchor_mask[i, :k] = True
             anchor_progress[i, :k] = torch.tensor(st.ref_progress, dtype=torch.float32)
+            query_vis_positions[i] = ends[-1]
             if m > 0:
                 memory_positions[i, :m] = ends[k:k + m]
                 memory_mask[i, :m] = True
@@ -757,6 +809,7 @@ class CoTProgressPredictor:
         model_kwargs.update(
             anchor_positions=anchor_positions.to(self.device),
             query_positions=prog_query_positions.to(self.device),
+            query_vis_positions=query_vis_positions.to(self.device),
             anchor_mask=anchor_mask.to(self.device),
             anchor_progress=anchor_progress.to(self.device),
             memory_positions=memory_positions.to(self.device),
@@ -1122,6 +1175,7 @@ def run_inference(args: argparse.Namespace) -> None:
         model_id=args.model_id,
         mode=args.mode,
         dtype=args.dtype,
+        attention=args.attention,
         merge_lora=args.merge_lora,
         batch_size=args.batch_size,
         max_memory=args.max_memory,
@@ -1173,6 +1227,7 @@ def run_inference(args: argparse.Namespace) -> None:
                 merge_lora=args.merge_lora,
                 device_map=args.device_map,
                 max_gpu_weight_gib=args.max_gpu_weight_gib,
+                attention=args.attention,
             )
             max_pixels = args.max_pixels if args.max_pixels is not None else cfg.data.get('max_pixels', 200704)
             run_config['max_pixels'] = max_pixels
@@ -1356,6 +1411,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help='thinking: generate <think>...</think> CoT then score heads; fast: direct single-pass head scoring.')
     parser.add_argument('--dtype', choices=['bf16', 'fp32'], default='bf16',
                         help='Parameter dtype on GPU (bf16 recommended for fast generation; fp32 uses BF16 autocast).')
+    parser.add_argument('--attention', choices=['auto', 'sdpa', 'flash_attention_2', 'flash_attention_4', 'eager'],
+                        default='auto',
+                        help='Attention backend override (default auto: maps flash_attention_4 checkpoints to sdpa for safe decoding).')
     parser.add_argument('--merge-lora', action=argparse.BooleanOptionalAction, default=True,
                         help='Merge LoRA weights into backbone before generation (faster decoding).')
     parser.add_argument('--device-map', choices=['single', 'auto'], default='single')
